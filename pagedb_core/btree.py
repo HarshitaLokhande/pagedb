@@ -79,6 +79,10 @@ class BPlusTree:
     insert(key, value)                  add or replace a key
     search(key) -> value or None        exact lookup
     range_scan(start, end) -> list      inclusive sorted range
+
+    The SQL layer can also:
+    create_new_tree(pager)              allocate a fresh root leaf (no meta page)
+    attach(pager, root_page)            open an existing root (no meta page)
     """
 
     def __init__(self, pager: Pager):
@@ -88,6 +92,10 @@ class BPlusTree:
         Otherwise read the root page number from the metadata page.
         """
         self.pager = pager
+        # Standalone trees persist the root on META_PAGE (page 1).
+        # Trees owned by Database set this to False and track the root
+        # in the catalog instead.
+        self._persist_meta = True
 
         # Fresh database: only page 0 (pager header) exists.
         # We need to create metadata + an empty leaf that will be the root.
@@ -102,6 +110,34 @@ class BPlusTree:
         else:
             # Reopening an existing tree: read the root from metadata.
             self.root = self._read_meta()
+
+    @classmethod
+    def create_new_tree(cls, pager: Pager) -> "BPlusTree":
+        """
+        Allocate a brand-new empty leaf and return a tree rooted there.
+
+        Used by the SQL Database so each table can have its own B+ tree
+        inside one shared pager file, without touching META_PAGE.
+        """
+        tree = cls.__new__(cls)
+        tree.pager = pager
+        tree._persist_meta = False
+        root = pager.allocate_page()
+        tree.root = root
+        tree._write_empty_leaf(root, next_leaf=0)
+        return tree
+
+    @classmethod
+    def attach(cls, pager: Pager, root_page: int) -> "BPlusTree":
+        """
+        Open an existing tree whose root page number is already known
+        (for example, loaded from the SQL catalog).
+        """
+        tree = cls.__new__(cls)
+        tree.pager = pager
+        tree._persist_meta = False
+        tree.root = root_page
+        return tree
 
     # ------------------------------------------------------------------
     # Metadata helpers (page 1)
@@ -128,7 +164,10 @@ class BPlusTree:
     def _set_root(self, root_page: int) -> None:
         """Update both our in-memory root and the on-disk metadata."""
         self.root = root_page
-        self._write_meta(root_page)
+        # Only standalone trees write META_PAGE.  Database-owned trees
+        # keep the catalog in sync after insert instead.
+        if self._persist_meta:
+            self._write_meta(root_page)
 
     # ------------------------------------------------------------------
     # Low-level node packing / unpacking
