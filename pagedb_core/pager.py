@@ -242,6 +242,16 @@ class Pager:
         # commit marker itself.
         self._wal.commit()
 
+        # ------------------------------------------------------------------
+        # TEST HOOK (inactive by default):
+        # If PAGEDB_CRASH_AT=after_wal_commit, hard-exit *after* the WAL
+        # commit marker is durable but *before* dirty pages are flushed to
+        # the main .db file.  Real crash-recovery tests use this window.
+        # Production / normal runs never set this variable.
+        # ------------------------------------------------------------------
+        if os.environ.get("PAGEDB_CRASH_AT") == "after_wal_commit":
+            os._exit(1)
+
         for page_num in sorted(self._dirty):
             data = self._cache[page_num]
             self._file.seek(page_num * PAGE_SIZE)

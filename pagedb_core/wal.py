@@ -148,6 +148,21 @@ class Wal:
 
     def _append_raw(self, record: bytes, *, sync: bool) -> None:
         """Write bytes at end of file; optionally fsync for durability."""
+        # ------------------------------------------------------------------
+        # TEST HOOK (inactive by default):
+        # If PAGEDB_CRASH_AT=torn_wal, write only the first half of this
+        # record, force it to disk, then hard-exit.  That leaves a truncated
+        # last frame for recovery to reject (checksum / length check).
+        # Production / normal runs never set this variable.
+        # ------------------------------------------------------------------
+        if os.environ.get("PAGEDB_CRASH_AT") == "torn_wal":
+            half = max(1, len(record) // 2)
+            self._file.seek(0, os.SEEK_END)
+            self._file.write(record[:half])
+            self._file.flush()
+            os.fsync(self._file.fileno())
+            os._exit(1)
+
         self._file.seek(0, os.SEEK_END)
         self._file.write(record)
         self._file.flush()
