@@ -30,6 +30,9 @@ KEYWORDS = {
     "AND",
     "INT",
     "TEXT",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
 }
 
 

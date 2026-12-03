@@ -71,6 +71,20 @@ class TestFormatResult(unittest.TestCase):
         self.assertIn("users", text)
         self.assertRegex(text.lower(), r"insert")
 
+    def test_begin_commit_rollback_result(self):
+        self.assertRegex(
+            format_result({"ok": True, "action": "begin"}).lower(),
+            r"transaction|begin",
+        )
+        self.assertRegex(
+            format_result({"ok": True, "action": "commit"}).lower(),
+            r"commit",
+        )
+        self.assertRegex(
+            format_result({"ok": True, "action": "rollback"}).lower(),
+            r"roll",
+        )
+
 
 class TestDotCommands(unittest.TestCase):
     def setUp(self):

@@ -29,6 +29,10 @@ pagedb commands:
 SQL tip:
   End every statement with a semicolon (;).
   You can split a statement across several lines.
+
+Transactions:
+  BEGIN; ... COMMIT;   group many changes into one durable unit
+  BEGIN; ... ROLLBACK; undo everything since BEGIN
 """
 
 
@@ -85,6 +89,12 @@ def format_result(result: dict[str, Any]) -> str:
         return f"Created table {table}."
     if action == "insert":
         return f"Inserted 1 row into {table}."
+    if action == "begin":
+        return "Transaction started."
+    if action == "commit":
+        return "Transaction committed."
+    if action == "rollback":
+        return "Transaction rolled back."
     if result.get("ok"):
         return "OK."
     return str(result)

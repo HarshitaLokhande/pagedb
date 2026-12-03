@@ -81,8 +81,10 @@ class Wal:
 
     Public methods
     --------------
-    append_page(n, data)   log a full page image, then flush + fsync
+    append_page(n, data)   log a full page image (fsync optional)
     commit()               log a commit marker, then flush + fsync
+    tell()                 current end-of-file byte offset
+    truncate(pos)          shrink the log back to `pos` (for ROLLBACK)
     read_all_records()     parse every valid-looking record (for tests)
     committed_pages()      page images from fully committed transactions
     checkpoint()           truncate the log to empty (after recovery)
@@ -109,21 +111,48 @@ class Wal:
     # Writing
     # ------------------------------------------------------------------
 
-    def append_page(self, page_num: int, data: bytes) -> None:
-        """Append a PAGE record and force it onto durable storage."""
+    def append_page(
+        self, page_num: int, data: bytes, *, sync: bool = True
+    ) -> None:
+        """
+        Append a PAGE record.
+
+        When sync=True (autocommit path), flush + fsync immediately.
+        Inside an explicit transaction we pass sync=False and fsync once
+        at COMMIT time for the whole batch.
+        """
         record = encode_page_record(page_num, data)
-        self._append_raw(record)
+        self._append_raw(record, sync=sync)
 
     def commit(self) -> None:
         """Append a COMMIT marker and force it onto durable storage."""
-        self._append_raw(encode_commit_record())
+        self._append_raw(encode_commit_record(), sync=True)
 
-    def _append_raw(self, record: bytes) -> None:
-        """Write bytes at end of file, flush Python buffers, then fsync."""
+    def tell(self) -> int:
+        """Return the current end-of-file offset (used as a ROLLBACK bookmark)."""
+        self._file.seek(0, os.SEEK_END)
+        return self._file.tell()
+
+    def truncate(self, pos: int) -> None:
+        """
+        Discard everything after `pos`.
+
+        ROLLBACK calls this to drop page records written since BEGIN.
+        """
+        if pos < 0:
+            raise ValueError(f"WAL truncate position must be >= 0, got {pos}")
+        self._file.seek(pos)
+        self._file.truncate()
+        self._file.flush()
+        os.fsync(self._file.fileno())
+
+    def _append_raw(self, record: bytes, *, sync: bool) -> None:
+        """Write bytes at end of file; optionally fsync for durability."""
         self._file.seek(0, os.SEEK_END)
         self._file.write(record)
         self._file.flush()
-        os.fsync(self._file.fileno())
+        if sync:
+            os.fsync(self._file.fileno())
 
     # ------------------------------------------------------------------
     # Reading / recovery helpers

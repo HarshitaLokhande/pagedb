@@ -8,6 +8,9 @@ Supported shapes (keywords already uppercased by the tokenizer):
     SELECT * FROM name
     SELECT * FROM name WHERE col = value
     SELECT * FROM name WHERE col >= a AND col <= b
+    BEGIN
+    COMMIT
+    ROLLBACK
 """
 
 from dataclasses import dataclass
@@ -53,7 +56,22 @@ class Select:
     where: Optional[Union[EqualWhere, RangeWhere]]
 
 
-Statement = Union[CreateTable, Insert, Select]
+@dataclass
+class Begin:
+    """Start an explicit transaction (BEGIN)."""
+
+
+@dataclass
+class Commit:
+    """Make the current transaction durable (COMMIT)."""
+
+
+@dataclass
+class Rollback:
+    """Undo everything since BEGIN (ROLLBACK)."""
+
+
+Statement = Union[CreateTable, Insert, Select, Begin, Commit, Rollback]
 
 
 # ---------------------------------------------------------------------------
@@ -116,10 +134,16 @@ def parse(tokens: list[Token]) -> Statement:
         stmt = _parse_insert(cur)
     elif first.kind == "KEYWORD" and first.value == "SELECT":
         stmt = _parse_select(cur)
+    elif first.kind == "KEYWORD" and first.value == "BEGIN":
+        stmt = _parse_begin(cur)
+    elif first.kind == "KEYWORD" and first.value == "COMMIT":
+        stmt = _parse_commit(cur)
+    elif first.kind == "KEYWORD" and first.value == "ROLLBACK":
+        stmt = _parse_rollback(cur)
     else:
         raise SQLSyntaxError(
-            f"Statement must start with CREATE, INSERT, or SELECT, "
-            f"got {first.value!r}"
+            f"Statement must start with CREATE, INSERT, SELECT, "
+            f"BEGIN, COMMIT, or ROLLBACK, got {first.value!r}"
         )
 
     if not cur.at_end():
@@ -132,6 +156,21 @@ def parse(tokens: list[Token]) -> Statement:
 # ---------------------------------------------------------------------------
 # Individual statement parsers
 # ---------------------------------------------------------------------------
+
+
+def _parse_begin(cur: _Cursor) -> Begin:
+    cur.expect_keyword("BEGIN")
+    return Begin()
+
+
+def _parse_commit(cur: _Cursor) -> Commit:
+    cur.expect_keyword("COMMIT")
+    return Commit()
+
+
+def _parse_rollback(cur: _Cursor) -> Rollback:
+    cur.expect_keyword("ROLLBACK")
+    return Rollback()
 
 
 def _parse_create(cur: _Cursor) -> CreateTable:

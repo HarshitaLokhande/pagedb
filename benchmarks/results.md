@@ -6,16 +6,21 @@ Database file: `bench.db` (gitignored).
 
 ## Numbers
 
-| Benchmark             | Result            | Notes                                |
-|-----------------------|-------------------|--------------------------------------|
-| Bulk insert           | 385 inserts/sec   | 100,000 rows in 259.98s              |
-| PK lookup (id = n)    | 2,356 lookups/sec | 1,000 queries, 1,000 hits, 0.424s    |
-| Full scan (score = n) | 3.8 lookups/sec   | 1,000 queries, 100,000 hits, 260.67s |
-| Range query (PK)      | 0.44 ms           | 100 rows (id 40000..40099)           |
+| Benchmark                 | Result            | Notes                                           |
+|---------------------------|-------------------|-------------------------------------------------|
+| Bulk insert (autocommit)  | 589 inserts/sec   | 100,000 rows in 169.87s — one COMMIT per INSERT |
+| Bulk insert (batched txn) | 3,445 inserts/sec | 100,000 rows in 29.03s — batches of 1,000       |
+| PK lookup (id = n)        | 6,726 lookups/sec | 1,000 queries, 1,000 hits, 0.149s               |
+| Full scan (score = n)     | 4.8 lookups/sec   | 1,000 queries, 100,000 hits, 210.39s            |
+| Range query (PK)          | 0.84 ms           | 100 rows (id 40000..40099)                      |
 
 ## How to read these
 
-- **Bulk insert** — one SQL INSERT per row, each ending in a WAL commit.
+- **Bulk insert (autocommit)** — one SQL INSERT per row, each ending in its
+  own WAL commit + fsync.  This is the Day 5 baseline ("before").
+- **Bulk insert (batched txn)** — same 100,000 rows, but grouped into
+  `BEGIN` ... 1,000 inserts ... `COMMIT` batches.  One fsync per batch
+  ("after" transactions).
 - **PK lookup** — `WHERE id = n` uses the B+ tree search (O(log n) pages).
 - **Full scan** — `WHERE score = n` walks every leaf because `score` is not
   the primary key. That is intentionally much slower.

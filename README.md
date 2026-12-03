@@ -40,10 +40,10 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 | Layer | Role |
 |-------|------|
 | **CLI** | Interactive SQL shell |
-| **Database / SQL** | Tokenize, parse, and run `CREATE` / `INSERT` / `SELECT` |
+| **Database / SQL** | Tokenize, parse, and run `CREATE` / `INSERT` / `SELECT` / `BEGIN` / `COMMIT` / `ROLLBACK` |
 | **B+ tree** | Primary-key index; point lookup, range scan, leaf splits |
-| **Pager** | Fixed-size pages, cache, allocate |
-| **WAL** | Log pages before writing the main file; redo on open |
+| **Pager** | Fixed-size pages, cache, allocate; defers main-file writes inside a transaction |
+| **WAL** | Log pages before writing the main file; redo on open; one fsync per COMMIT batch |
 
 ## Quick start — CLI
 
@@ -56,10 +56,14 @@ python -m pagedb_core.cli mydb.db
 ```text
 pagedb> CREATE TABLE users (id INT, name TEXT);
 Created table users.
+pagedb> BEGIN;
+Transaction started.
 pagedb> INSERT INTO users VALUES (1, 'Alice');
 Inserted 1 row into users.
 pagedb> INSERT INTO users VALUES (2, 'Bob');
 Inserted 1 row into users.
+pagedb> COMMIT;
+Transaction committed.
 pagedb> SELECT * FROM users;
 id | name
 ---+-----
@@ -81,6 +85,11 @@ Meta-commands (no semicolon needed): `.help`, `.tables`, `.exit`.
 
 SQL must end with `;`. You can split a statement across several lines.
 
+Transactions: `BEGIN` ... `COMMIT` groups many changes into one durable
+unit (one WAL fsync for the batch). `ROLLBACK` undoes everything since
+`BEGIN`. Outside a transaction, each `INSERT` / `CREATE TABLE` still
+autocommits on its own.
+
 ## Tests
 
 ```bash
@@ -100,17 +109,22 @@ prints a table, and writes `benchmarks/results.md`.
 
 ### Results (from a real run on this machine)
 
-| Benchmark             | Result            | Notes                                |
-|-----------------------|-------------------|--------------------------------------|
-| Bulk insert           | 385 inserts/sec   | 100,000 rows in 259.98s              |
-| PK lookup (id = n)    | 2,356 lookups/sec | 1,000 queries, 1,000 hits, 0.424s    |
-| Full scan (score = n) | 3.8 lookups/sec   | 1,000 queries, 100,000 hits, 260.67s |
-| Range query (PK)      | 0.44 ms           | 100 rows (id 40000..40099)           |
+| Benchmark                 | Result            | Notes                                           |
+|---------------------------|-------------------|-------------------------------------------------|
+| Bulk insert (autocommit)  | 589 inserts/sec   | 100,000 rows in 169.87s — one COMMIT per INSERT |
+| Bulk insert (batched txn) | 3,445 inserts/sec | 100,000 rows in 29.03s — batches of 1,000       |
+| PK lookup (id = n)        | 6,726 lookups/sec | 1,000 queries, 1,000 hits, 0.149s               |
+| Full scan (score = n)     | 4.8 lookups/sec   | 1,000 queries, 100,000 hits, 210.39s            |
+| Range query (PK)          | 0.84 ms           | 100 rows (id 40000..40099)                      |
+
+**Before / after transactions:** autocommit insert is the Day 5-style
+baseline (~589 inserts/sec). The same 100,000 rows inside `BEGIN` ...
+batches of 1,000 ... `COMMIT` reach ~3,445 inserts/sec — about **6×**
+faster — because each batch pays for only one WAL `fsync`.
 
 Primary-key lookups use the B+ tree (`O(log n)` pages). Filtering on a
 non-key column must scan every leaf, which is why it is hundreds of times
-slower. Each `INSERT` ends with a WAL commit (including `fsync`), so bulk
-load is intentionally honest rather than artificially fast.
+slower.
 
 ## Limitations and tradeoffs
 
@@ -122,13 +136,10 @@ load is intentionally honest rather than artificially fast.
 - **One table per tree** — each table owns its own B+ tree; the catalog on page 1
   remembers schemas and root pages.
 - **Single-threaded** — no concurrent connections or locking protocol.
+- **No nested transactions** — a second `BEGIN` (or `COMMIT`/`ROLLBACK`
+  without `BEGIN`) raises `TransactionError`.
 - **Crash recovery tested by simulation** — WAL redo is covered by tests that
   simulate a crash (corrupt / missing commit), not by pulling the power cord.
+  An open transaction with no commit marker is discarded on reopen.
 
-## Author
 
-<!-- Write your name, contact, and a short bio here. -->
-
-## Resume / portfolio
-
-<!-- Link your resume, related projects, or write-up here. -->

@@ -28,3 +28,7 @@ class ColumnCountError(PageDBError):
 
 class ValueTooLongError(PageDBError):
     """Serialized row value exceeded the B+ tree's max value size."""
+
+
+class TransactionError(PageDBError):
+    """BEGIN / COMMIT / ROLLBACK used incorrectly (nested or missing BEGIN)."""

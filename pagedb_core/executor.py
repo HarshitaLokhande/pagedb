@@ -14,10 +14,13 @@ from pagedb_core.errors import (
     UnknownTableError,
 )
 from pagedb_core.parser import (
+    Begin,
+    Commit,
     CreateTable,
     EqualWhere,
     Insert,
     RangeWhere,
+    Rollback,
     Select,
     Statement,
 )
@@ -72,6 +75,13 @@ def execute_statement(
 
     if isinstance(stmt, Select):
         return _exec_select(stmt, tables, trees)
+
+    # BEGIN / COMMIT / ROLLBACK are handled in Database.execute so the
+    # pager and catalog stay in sync.  Reaching here is a programming error.
+    if isinstance(stmt, (Begin, Commit, Rollback)):
+        raise SQLSyntaxError(
+            f"{type(stmt).__name__} must be handled by Database.execute"
+        )
 
     raise SQLSyntaxError(f"Unsupported statement type: {type(stmt).__name__}")
 

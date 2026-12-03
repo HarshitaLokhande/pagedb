@@ -9,16 +9,37 @@ Page 2+  : B+ tree nodes belonging to user tables
 
 Each table owns its own B+ tree.  The first INT column is the key;
 remaining columns are packed into the value (see rowcodec.py).
+
+Transactions
+------------
+Outside BEGIN ... COMMIT, each INSERT / CREATE TABLE is autocommit
+(one WAL commit marker per statement) — same as before Day 6.
+
+Inside an explicit transaction, page writes go to the WAL and the
+in-memory cache, but the single COMMIT marker (and one fsync) is written
+only when COMMIT runs.  ROLLBACK restores pager cache, page count,
+catalog, and B+ tree roots to the state captured at BEGIN.
 """
 
 import struct
 from typing import Any
 
 from pagedb_core.btree import BPlusTree
-from pagedb_core.errors import DuplicateTableError, SQLSyntaxError
+from pagedb_core.errors import (
+    DuplicateTableError,
+    SQLSyntaxError,
+    TransactionError,
+)
 from pagedb_core.executor import TableInfo, execute_statement
 from pagedb_core.pager import PAGE_SIZE, Pager
-from pagedb_core.parser import CreateTable, Insert, parse
+from pagedb_core.parser import (
+    Begin,
+    Commit,
+    CreateTable,
+    Insert,
+    Rollback,
+    parse,
+)
 from pagedb_core.tokenizer import tokenize
 
 # Catalog lives on a fixed page so we can find schemas after reopen.
@@ -36,6 +57,9 @@ class Database:
         self.pager = Pager(path)
         self.tables: dict[str, TableInfo] = {}
         self.trees: dict[str, BPlusTree] = {}
+
+        # Catalog snapshot taken at BEGIN (restored on ROLLBACK).
+        self._txn_tables: dict[str, TableInfo] | None = None
 
         # Brand-new file: only page 0 exists.  Allocate the catalog page.
         header = self.pager.read_page(0)
@@ -56,11 +80,26 @@ class Database:
         """
         Tokenize, parse, and run one SQL statement.  Return a result dict.
 
-        INSERT and CREATE TABLE are one WAL transaction: after the statement
-        finishes, we write a commit marker so recovery can redo those pages.
+        Autocommit: INSERT and CREATE TABLE each get a WAL commit marker.
+        Inside BEGIN ... COMMIT, markers are deferred until COMMIT.
         """
         tokens = tokenize(sql)
         stmt = parse(tokens)
+
+        # --- transaction control statements ---
+        if isinstance(stmt, Begin):
+            self._begin()
+            return {"ok": True, "action": "begin"}
+
+        if isinstance(stmt, Commit):
+            self._commit()
+            return {"ok": True, "action": "commit"}
+
+        if isinstance(stmt, Rollback):
+            self._rollback()
+            return {"ok": True, "action": "rollback"}
+
+        # --- data / schema statements ---
         result = execute_statement(
             stmt,
             self.tables,
@@ -68,8 +107,8 @@ class Database:
             create_table_cb=self._create_table,
             sync_root_cb=self._sync_root,
         )
-        # SELECT (and anything read-only) does not need a commit marker.
-        if isinstance(stmt, (CreateTable, Insert)):
+        # Autocommit only when we are NOT inside an explicit transaction.
+        if isinstance(stmt, (CreateTable, Insert)) and not self.pager.in_transaction:
             self.pager.commit()
         return result
 
@@ -78,6 +117,57 @@ class Database:
         self.pager.close()
         self.tables.clear()
         self.trees.clear()
+        self._txn_tables = None
+
+    # ------------------------------------------------------------------
+    # BEGIN / COMMIT / ROLLBACK
+    # ------------------------------------------------------------------
+
+    def _begin(self) -> None:
+        """Start an explicit transaction; nested BEGIN is an error."""
+        if self.pager.in_transaction:
+            raise TransactionError(
+                "Already in a transaction (nested BEGIN is not supported)"
+            )
+        # Snapshot catalog so ROLLBACK can restore table list + roots.
+        self._txn_tables = {
+            name: TableInfo(info.name, list(info.columns), info.root_page)
+            for name, info in self.tables.items()
+        }
+        self.pager.begin_transaction()
+
+    def _commit(self) -> None:
+        """Durable COMMIT: one WAL fsync for the whole batch."""
+        if not self.pager.in_transaction:
+            raise TransactionError("No transaction in progress (COMMIT without BEGIN)")
+        self.pager.commit_transaction()
+        self._txn_tables = None
+
+    def _rollback(self) -> None:
+        """
+        Undo everything since BEGIN.
+
+        1. Restore pager cache + page_count + truncate WAL.
+        2. Restore catalog (tables / trees) from the BEGIN snapshot.
+        """
+        if not self.pager.in_transaction:
+            raise TransactionError(
+                "No transaction in progress (ROLLBACK without BEGIN)"
+            )
+        self.pager.rollback_transaction()
+        self._restore_catalog_snapshot()
+        self._txn_tables = None
+
+    def _restore_catalog_snapshot(self) -> None:
+        """Rebuild self.tables / self.trees from the BEGIN snapshot."""
+        assert self._txn_tables is not None
+        self.tables.clear()
+        self.trees.clear()
+        for name, info in self._txn_tables.items():
+            restored = TableInfo(info.name, list(info.columns), info.root_page)
+            self.tables[name] = restored
+            # Re-attach trees at the old root so in-memory roots match disk.
+            self.trees[name] = BPlusTree.attach(self.pager, restored.root_page)
 
     # ------------------------------------------------------------------
     # CREATE TABLE

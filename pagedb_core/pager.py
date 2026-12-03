@@ -7,6 +7,10 @@ us the page size and how many pages the file currently has.
 
 Every durable page write goes to the write-ahead log first (see wal.py),
 then to the main file.  On open we run WAL recovery and checkpoint.
+
+Explicit transactions (BEGIN / COMMIT / ROLLBACK) change the write path:
+inside a transaction we log pages and update the in-memory cache, but we
+defer writing the main file and defer the single WAL fsync until COMMIT.
 """
 
 import os
@@ -35,12 +39,16 @@ class Pager:
 
     Public methods
     --------------
-    __init__(path)       open or create the file (runs WAL recovery)
-    read_page(n)         return the bytes of page n
-    write_page(n, data)  store exactly PAGE_SIZE bytes on page n
-    allocate_page()      grow the file by one page; return its number
-    commit()             write a WAL commit marker (end of one SQL unit)
-    close()              flush and close the underlying file
+    __init__(path)              open or create the file (runs WAL recovery)
+    read_page(n)                return the bytes of page n
+    write_page(n, data)         store exactly PAGE_SIZE bytes on page n
+    allocate_page()             grow the file by one page; return its number
+    commit()                    write a WAL commit marker (autocommit unit)
+    begin_transaction()         start an explicit multi-statement transaction
+    commit_transaction()        durable COMMIT for an explicit transaction
+    rollback_transaction()      undo page/cache/WAL changes since BEGIN
+    in_transaction              True while inside BEGIN ... COMMIT/ROLLBACK
+    close()                     flush and close the underlying file
     """
 
     def __init__(self, path: str):
@@ -55,11 +63,19 @@ class Pager:
         self.path = path
 
         # Small in-memory cache: page_number -> page_bytes.
-        # write_page always updates both the cache AND the disk (write-through).
+        # Outside a transaction, write_page is write-through (cache + disk).
+        # Inside a transaction, we update the cache only and flush on COMMIT.
         self._cache: dict[int, bytes] = {}
 
         # Companion WAL file, e.g. demo.db-wal
         self._wal = Wal(wal_path_for(path))
+
+        # Explicit transaction state (BEGIN / COMMIT / ROLLBACK).
+        self._in_transaction = False
+        self._dirty: set[int] = set()  # pages changed since BEGIN
+        self._txn_wal_pos = 0  # WAL file size at BEGIN (rollback bookmark)
+        self._txn_cache_snapshot: dict[int, bytes] = {}
+        self._txn_page_count = 0
 
         if os.path.exists(path):
             # --- reopen an existing file ---
@@ -125,18 +141,29 @@ class Pager:
         """
         Persist one page.
 
-        When use_wal is True (normal path), append to the WAL and fsync
-        *before* touching the main file.  Recovery uses use_wal=False so
-        redoing pages does not grow the log again.
+        Autocommit (not in a transaction):
+          WAL append + fsync, then write the main file (write-through).
+
+        Inside an explicit transaction:
+          WAL append *without* fsync, update the cache only.  The main
+          file and the single batch fsync happen on COMMIT.  That way a
+          crash before COMMIT leaves the main file untouched, and recovery
+          discards the WAL pages (no commit marker).
         """
         data = bytes(data)
         if use_wal:
-            self._wal.append_page(n, data)
+            # One fsync per page outside a txn; batch fsync at COMMIT inside.
+            self._wal.append_page(n, data, sync=not self._in_transaction)
 
         self._cache[n] = data
-        self._file.seek(n * PAGE_SIZE)
-        self._file.write(data)
-        self._file.flush()
+
+        if self._in_transaction:
+            # Defer the main-file write until COMMIT.
+            self._dirty.add(n)
+        else:
+            self._file.seek(n * PAGE_SIZE)
+            self._file.write(data)
+            self._file.flush()
 
     def _recover(self) -> None:
         """
@@ -174,9 +201,77 @@ class Pager:
         """
         Mark the current WAL records as one durable transaction.
 
-        Database.execute() calls this after INSERT / CREATE TABLE.
+        Database.execute() calls this after INSERT / CREATE TABLE when
+        *not* inside an explicit BEGIN ... COMMIT block (autocommit).
         """
         self._wal.commit()
+
+    # ------------------------------------------------------------------
+    # Explicit transactions
+    # ------------------------------------------------------------------
+
+    @property
+    def in_transaction(self) -> bool:
+        """True between BEGIN and COMMIT/ROLLBACK."""
+        return self._in_transaction
+
+    def begin_transaction(self) -> None:
+        """
+        Snapshot cache + page_count and remember the WAL end offset.
+
+        From here until COMMIT/ROLLBACK, page writes stay in the cache
+        (and the WAL) but do not touch the main database file yet.
+        """
+        self._in_transaction = True
+        self._dirty = set()
+        # Deep-copy page bytes so ROLLBACK can restore exact images.
+        self._txn_cache_snapshot = {
+            page_num: bytes(data) for page_num, data in self._cache.items()
+        }
+        self._txn_page_count = self._page_count
+        self._txn_wal_pos = self._wal.tell()
+
+    def commit_transaction(self) -> None:
+        """
+        Make the open transaction durable.
+
+        1. Append one COMMIT marker and fsync the WAL once (whole batch).
+        2. Write every dirty page into the main database file.
+        """
+        # Single fsync for every page record logged since BEGIN, plus the
+        # commit marker itself.
+        self._wal.commit()
+
+        for page_num in sorted(self._dirty):
+            data = self._cache[page_num]
+            self._file.seek(page_num * PAGE_SIZE)
+            self._file.write(data)
+        self._file.flush()
+
+        self._dirty.clear()
+        self._txn_cache_snapshot.clear()
+        self._in_transaction = False
+
+    def rollback_transaction(self) -> None:
+        """
+        Undo all page / cache / WAL changes since BEGIN.
+
+        Restores the in-memory cache and page_count to the BEGIN snapshot,
+        and truncates the WAL so uncommitted page records disappear.
+        """
+        # Put the cache back exactly as it was at BEGIN.  Pages that were
+        # only dirtied during the txn and were not in the snapshot simply
+        # vanish from the cache; the next read loads the old disk image.
+        self._cache = {
+            page_num: bytes(data)
+            for page_num, data in self._txn_cache_snapshot.items()
+        }
+        self._page_count = self._txn_page_count
+        self._wal.truncate(self._txn_wal_pos)
+
+        self._dirty.clear()
+        self._txn_cache_snapshot.clear()
+        self._in_transaction = False
 
     # ------------------------------------------------------------------
     # Validation helper
@@ -222,8 +317,8 @@ class Pager:
         """
         Write exactly PAGE_SIZE bytes to page n.
 
-        This is a *write-through* cache: the data goes into the WAL, then
-        the cache, then the main database file.
+        Outside a transaction this is write-through (WAL + cache + file).
+        Inside a transaction the main file write is deferred until COMMIT.
         """
         self._check_page_number(n)
 
@@ -240,25 +335,30 @@ class Pager:
         Grow the file by one blank page and return its page number.
 
         The new page is filled with zeros.  The header's page_count is
-        updated so the growth survives a reopen.
+        updated so the growth survives a reopen (after COMMIT / autocommit).
         """
         new_page_num = self._page_count
         self._page_count += 1
 
-        # Persist the new page count in the header (WAL + main file).
+        # Persist the new page count in the header (WAL + main file / cache).
         self._write_header()
 
-        # Write a zero-filled page (WAL + main file).
+        # Write a zero-filled page (WAL + main file / cache).
         blank = b"\x00" * PAGE_SIZE
         self._write_page_internal(new_page_num, blank, use_wal=True)
 
         return new_page_num
 
     def close(self) -> None:
-        """Flush any pending writes and close the file handles."""
+        """Flush and close the file handles."""
+        # Important: do NOT flush uncommitted dirty pages to the main file.
+        # Leaving them only in the WAL (with no commit marker) lets recovery
+        # discard an open transaction after a crash or abrupt exit.
         if self._file is not None and not self._file.closed:
             self._file.flush()
             self._file.close()
         if self._wal is not None:
             self._wal.close()
         self._cache.clear()
+        self._dirty.clear()
+        self._in_transaction = False

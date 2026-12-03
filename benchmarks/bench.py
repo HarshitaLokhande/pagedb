@@ -2,10 +2,11 @@
 bench.py — simple performance numbers for pagedb.
 
 Measures:
-  1. Bulk insert of N rows (inserts / second)
-  2. 1,000 primary-key point lookups  (WHERE id = n)
-  3. 1,000 full-scan filters          (WHERE on a non-key column)
-  4. One range query on the primary key
+  1. 100,000 inserts as single autocommit statements
+  2. 100,000 inserts in BEGIN...COMMIT batches of 1,000
+  3. 1,000 primary-key point lookups  (WHERE id = n)
+  4. 1,000 full-scan filters          (WHERE on a non-key column)
+  5. One range query on the primary key
 
 Results are printed as a table and written to benchmarks/results.md.
 
@@ -33,6 +34,7 @@ from pagedb_core.database import Database
 # ---------------------------------------------------------------------------
 
 NUM_ROWS = 100_000
+BATCH_SIZE = 1_000
 NUM_LOOKUPS = 1_000
 RANGE_LOW = 40_000
 RANGE_HIGH = 40_099  # 100 keys in the range
@@ -68,41 +70,80 @@ def _fmt_table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(out)
 
 
+def _insert_autocommit(db: Database, n: int) -> float:
+    """Insert n rows with one COMMIT per INSERT.  Return elapsed seconds."""
+    t0 = time.perf_counter()
+    for i in range(1, n + 1):
+        db.execute(f"INSERT INTO bench VALUES ({i}, 'u{i}', {i % 1000})")
+    return time.perf_counter() - t0
+
+
+def _insert_batched(db: Database, n: int, batch_size: int) -> float:
+    """Insert n rows in BEGIN...COMMIT batches.  Return elapsed seconds."""
+    t0 = time.perf_counter()
+    for start in range(1, n + 1, batch_size):
+        db.execute("BEGIN")
+        end = min(start + batch_size - 1, n)
+        for i in range(start, end + 1):
+            db.execute(f"INSERT INTO bench VALUES ({i}, 'u{i}', {i % 1000})")
+        db.execute("COMMIT")
+    return time.perf_counter() - t0
+
+
 def run_benchmark() -> list[tuple[str, str, str]]:
     """
     Run all timed scenarios.
 
     Returns a list of (name, metric, notes) rows for the results table.
     """
-    _remove_db_files(DB_PATH)
-
-    db = Database(str(DB_PATH))
     results: list[tuple[str, str, str]] = []
 
+    # ---- 1. Autocommit bulk insert (before / baseline) ------------------
+    _remove_db_files(DB_PATH)
+    db = Database(str(DB_PATH))
     try:
         db.execute("CREATE TABLE bench (id INT, name TEXT, score INT)")
-
-        # ---- 1. Bulk insert -------------------------------------------------
-        print(f"Inserting {NUM_ROWS:,} rows...", flush=True)
-        t0 = time.perf_counter()
-        for i in range(1, NUM_ROWS + 1):
-            # Short values so we stay under the 100-byte value limit.
-            db.execute(
-                f"INSERT INTO bench VALUES ({i}, 'u{i}', {i % 1000})"
-            )
-        elapsed = time.perf_counter() - t0
+        print(
+            f"Inserting {NUM_ROWS:,} rows (autocommit, one COMMIT each)...",
+            flush=True,
+        )
+        elapsed = _insert_autocommit(db, NUM_ROWS)
         ips = NUM_ROWS / elapsed if elapsed > 0 else 0.0
         results.append(
             (
-                "Bulk insert",
+                "Bulk insert (autocommit)",
                 f"{ips:,.0f} inserts/sec",
-                f"{NUM_ROWS:,} rows in {elapsed:.2f}s",
+                f"{NUM_ROWS:,} rows in {elapsed:.2f}s — one COMMIT per INSERT",
+            )
+        )
+        print(f"  done in {elapsed:.2f}s ({ips:,.0f} inserts/sec)", flush=True)
+    finally:
+        db.close()
+
+    # ---- 2. Batched transactional insert (after) ------------------------
+    _remove_db_files(DB_PATH)
+    db = Database(str(DB_PATH))
+    try:
+        db.execute("CREATE TABLE bench (id INT, name TEXT, score INT)")
+        print(
+            f"Inserting {NUM_ROWS:,} rows "
+            f"(BEGIN...COMMIT batches of {BATCH_SIZE:,})...",
+            flush=True,
+        )
+        elapsed = _insert_batched(db, NUM_ROWS, BATCH_SIZE)
+        ips = NUM_ROWS / elapsed if elapsed > 0 else 0.0
+        results.append(
+            (
+                "Bulk insert (batched txn)",
+                f"{ips:,.0f} inserts/sec",
+                f"{NUM_ROWS:,} rows in {elapsed:.2f}s — "
+                f"batches of {BATCH_SIZE:,}",
             )
         )
         print(f"  done in {elapsed:.2f}s ({ips:,.0f} inserts/sec)", flush=True)
 
-        # ---- 2. Primary-key point lookups -----------------------------------
-        # Use deterministic random picks so a re-run is comparable.
+        # Lookups run against the batched database (same final data).
+        # ---- 3. Primary-key point lookups -------------------------------
         rng = random.Random(42)
         keys = [rng.randint(1, NUM_ROWS) for _ in range(NUM_LOOKUPS)]
 
@@ -123,11 +164,13 @@ def run_benchmark() -> list[tuple[str, str, str]]:
         )
         print(f"  done in {elapsed:.3f}s ({lps:,.0f} lookups/sec)", flush=True)
 
-        # ---- 3. Full-scan filter on non-key column --------------------------
-        # score is NOT the primary key, so each query walks the whole tree.
+        # ---- 4. Full-scan filter on non-key column ----------------------
         scores = [rng.randint(0, 999) for _ in range(NUM_LOOKUPS)]
 
-        print(f"Running {NUM_LOOKUPS:,} full-scan filters (score = n)...", flush=True)
+        print(
+            f"Running {NUM_LOOKUPS:,} full-scan filters (score = n)...",
+            flush=True,
+        )
         t0 = time.perf_counter()
         hits = 0
         for score in scores:
@@ -146,7 +189,7 @@ def run_benchmark() -> list[tuple[str, str, str]]:
         )
         print(f"  done in {elapsed:.2f}s ({sps:,.1f} lookups/sec)", flush=True)
 
-        # ---- 4. Range query on primary key ----------------------------------
+        # ---- 5. Range query on primary key ------------------------------
         print(
             f"Running range query id >= {RANGE_LOW} AND id <= {RANGE_HIGH}...",
             flush=True,
@@ -193,7 +236,11 @@ Database file: `{DB_PATH.name}` (gitignored).
 
 ## How to read these
 
-- **Bulk insert** — one SQL INSERT per row, each ending in a WAL commit.
+- **Bulk insert (autocommit)** — one SQL INSERT per row, each ending in its
+  own WAL commit + fsync.  This is the Day 5 baseline ("before").
+- **Bulk insert (batched txn)** — same 100,000 rows, but grouped into
+  `BEGIN` ... 1,000 inserts ... `COMMIT` batches.  One fsync per batch
+  ("after" transactions).
 - **PK lookup** — `WHERE id = n` uses the B+ tree search (O(log n) pages).
 - **Full scan** — `WHERE score = n` walks every leaf because `score` is not
   the primary key. That is intentionally much slower.
@@ -207,6 +254,7 @@ def main() -> int:
     print("pagedb benchmark")
     print(f"  db file : {DB_PATH}")
     print(f"  rows    : {NUM_ROWS:,}")
+    print(f"  batch   : {BATCH_SIZE:,}")
     print(f"  lookups : {NUM_LOOKUPS:,}")
     print()
 
@@ -218,7 +266,7 @@ def main() -> int:
     print("-------")
     # Print the markdown table portion for the terminal.
     for name, metric, notes in rows:
-        print(f"  {name:<24} {metric:<22} {notes}")
+        print(f"  {name:<28} {metric:<22} {notes}")
     print()
     print(f"Wrote {RESULTS_PATH}")
     return 0
