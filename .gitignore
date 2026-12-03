@@ -2,4 +2,9 @@ venv/
 __pycache__/
 *.pyc
 *.db
+*-wal
 .pytest_cache/
+
+# Benchmark working database (results.md is kept)
+benchmarks/bench.db
+benchmarks/bench.db-wal
