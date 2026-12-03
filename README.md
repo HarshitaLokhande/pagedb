@@ -40,8 +40,8 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 | Layer | Role |
 |-------|------|
 | **CLI** | Interactive SQL shell |
-| **Database / SQL** | Tokenize, parse, and run `CREATE` / `INSERT` / `SELECT` / `BEGIN` / `COMMIT` / `ROLLBACK` |
-| **B+ tree** | Primary-key index; point lookup, range scan, leaf splits |
+| **Database / SQL** | Tokenize, parse, and run `CREATE` / `INSERT` / `SELECT` / `DELETE` / `UPDATE` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **B+ tree** | Primary-key index; point lookup, range scan, leaf splits, delete with borrow/merge |
 | **Pager** | Fixed-size pages, cache, allocate; defers main-file writes inside a transaction |
 | **WAL** | Log pages before writing the main file; redo on open; one fsync per COMMIT batch |
 
@@ -75,6 +75,10 @@ id | name
 ---+-----
 2  | Bob
 1 row
+pagedb> UPDATE users SET name = 'Robert' WHERE id = 2;
+1 row updated
+pagedb> DELETE FROM users WHERE id = 1;
+1 row deleted
 pagedb> .tables
 users
 pagedb> .exit
@@ -87,8 +91,8 @@ SQL must end with `;`. You can split a statement across several lines.
 
 Transactions: `BEGIN` ... `COMMIT` groups many changes into one durable
 unit (one WAL fsync for the batch). `ROLLBACK` undoes everything since
-`BEGIN`. Outside a transaction, each `INSERT` / `CREATE TABLE` still
-autocommits on its own.
+`BEGIN`. Outside a transaction, each `INSERT` / `CREATE TABLE` /
+`DELETE` / `UPDATE` still autocommits on its own.
 
 ## Tests
 
@@ -131,8 +135,13 @@ slower.
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
 - **Fixed 100-byte values** — non-key columns are packed into a value blob capped
   at `MAX_VALUE_SIZE` (100 bytes).
-- **No delete or node merging** — inserts and splits are supported; deletes and
-  rebalancing are out of scope for this teaching engine.
+- **No updating the primary key** — `UPDATE ... SET id = ...` is rejected; change
+  non-key columns only. To “move” a key, delete the old row and insert a new one.
+- **DELETE / UPDATE need a WHERE** — bare `DELETE FROM t` / `UPDATE t SET ...`
+  without `WHERE` is not supported.
+- **SQL tree free pages** — B+ tree delete rebalances and can free pages for
+  standalone trees; catalog-owned SQL tables do not yet reuse freed pages
+  (pages may leak until a later free-list wiring).
 - **One table per tree** — each table owns its own B+ tree; the catalog on page 1
   remembers schemas and root pages.
 - **Single-threaded** — no concurrent connections or locking protocol.

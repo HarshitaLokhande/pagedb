@@ -89,6 +89,12 @@ def format_result(result: dict[str, Any]) -> str:
         return f"Created table {table}."
     if action == "insert":
         return f"Inserted 1 row into {table}."
+    if action == "delete":
+        n = int(result.get("rowcount", 0))
+        return f"{n} row deleted" if n == 1 else f"{n} rows deleted"
+    if action == "update":
+        n = int(result.get("rowcount", 0))
+        return f"{n} row updated" if n == 1 else f"{n} rows updated"
     if action == "begin":
         return "Transaction started."
     if action == "commit":

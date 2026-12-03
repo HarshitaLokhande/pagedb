@@ -8,6 +8,8 @@ Supported shapes (keywords already uppercased by the tokenizer):
     SELECT * FROM name
     SELECT * FROM name WHERE col = value
     SELECT * FROM name WHERE col >= a AND col <= b
+    DELETE FROM name WHERE ...
+    UPDATE name SET col = value [, ...] WHERE ...
     BEGIN
     COMMIT
     ROLLBACK
@@ -57,6 +59,23 @@ class Select:
 
 
 @dataclass
+class Delete:
+    """DELETE FROM table WHERE ... — where is required."""
+
+    table: str
+    where: Union[EqualWhere, RangeWhere]
+
+
+@dataclass
+class Update:
+    """UPDATE table SET col = val [, ...] WHERE ... — where is required."""
+
+    table: str
+    assignments: list[tuple[str, Union[int, str]]]  # [(col, value), ...]
+    where: Union[EqualWhere, RangeWhere]
+
+
+@dataclass
 class Begin:
     """Start an explicit transaction (BEGIN)."""
 
@@ -71,7 +90,9 @@ class Rollback:
     """Undo everything since BEGIN (ROLLBACK)."""
 
 
-Statement = Union[CreateTable, Insert, Select, Begin, Commit, Rollback]
+Statement = Union[
+    CreateTable, Insert, Select, Delete, Update, Begin, Commit, Rollback
+]
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +155,10 @@ def parse(tokens: list[Token]) -> Statement:
         stmt = _parse_insert(cur)
     elif first.kind == "KEYWORD" and first.value == "SELECT":
         stmt = _parse_select(cur)
+    elif first.kind == "KEYWORD" and first.value == "DELETE":
+        stmt = _parse_delete(cur)
+    elif first.kind == "KEYWORD" and first.value == "UPDATE":
+        stmt = _parse_update(cur)
     elif first.kind == "KEYWORD" and first.value == "BEGIN":
         stmt = _parse_begin(cur)
     elif first.kind == "KEYWORD" and first.value == "COMMIT":
@@ -143,7 +168,8 @@ def parse(tokens: list[Token]) -> Statement:
     else:
         raise SQLSyntaxError(
             f"Statement must start with CREATE, INSERT, SELECT, "
-            f"BEGIN, COMMIT, or ROLLBACK, got {first.value!r}"
+            f"DELETE, UPDATE, BEGIN, COMMIT, or ROLLBACK, "
+            f"got {first.value!r}"
         )
 
     if not cur.at_end():
@@ -247,6 +273,51 @@ def _parse_select(cur: _Cursor) -> Select:
         where = _parse_where(cur)
 
     return Select(table=table, where=where)
+
+
+def _parse_delete(cur: _Cursor) -> Delete:
+    """DELETE FROM name WHERE ... (WHERE is required)."""
+    cur.expect_keyword("DELETE")
+    cur.expect_keyword("FROM")
+    table = cur.expect("IDENT").value
+    assert isinstance(table, str)
+
+    nxt = cur.peek()
+    if nxt is None or nxt.kind != "KEYWORD" or nxt.value != "WHERE":
+        raise SQLSyntaxError("DELETE requires a WHERE clause")
+    where = _parse_where(cur)
+    return Delete(table=table, where=where)
+
+
+def _parse_update(cur: _Cursor) -> Update:
+    """UPDATE name SET col = value [, ...] WHERE ... (WHERE required)."""
+    cur.expect_keyword("UPDATE")
+    table = cur.expect("IDENT").value
+    assert isinstance(table, str)
+
+    cur.expect_keyword("SET")
+    assignments: list[tuple[str, Union[int, str]]] = []
+    while True:
+        col = cur.expect("IDENT").value
+        assert isinstance(col, str)
+        cur.expect("OP", "=")
+        value = _parse_literal(cur)
+        assignments.append((col, value))
+
+        nxt = cur.peek()
+        if nxt is not None and nxt.kind == "COMMA":
+            cur.next()
+            continue
+        break
+
+    if not assignments:
+        raise SQLSyntaxError("UPDATE SET needs at least one assignment")
+
+    nxt = cur.peek()
+    if nxt is None or nxt.kind != "KEYWORD" or nxt.value != "WHERE":
+        raise SQLSyntaxError("UPDATE requires a WHERE clause")
+    where = _parse_where(cur)
+    return Update(table=table, assignments=assignments, where=where)
 
 
 def _parse_where(cur: _Cursor) -> Union[EqualWhere, RangeWhere]:

@@ -12,8 +12,8 @@ remaining columns are packed into the value (see rowcodec.py).
 
 Transactions
 ------------
-Outside BEGIN ... COMMIT, each INSERT / CREATE TABLE is autocommit
-(one WAL commit marker per statement) — same as before Day 6.
+Outside BEGIN ... COMMIT, each INSERT / CREATE TABLE / DELETE / UPDATE
+is autocommit (one WAL commit marker per statement).
 
 Inside an explicit transaction, page writes go to the WAL and the
 in-memory cache, but the single COMMIT marker (and one fsync) is written
@@ -36,8 +36,10 @@ from pagedb_core.parser import (
     Begin,
     Commit,
     CreateTable,
+    Delete,
     Insert,
     Rollback,
+    Update,
     parse,
 )
 from pagedb_core.tokenizer import tokenize
@@ -80,8 +82,8 @@ class Database:
         """
         Tokenize, parse, and run one SQL statement.  Return a result dict.
 
-        Autocommit: INSERT and CREATE TABLE each get a WAL commit marker.
-        Inside BEGIN ... COMMIT, markers are deferred until COMMIT.
+        Autocommit: INSERT, CREATE TABLE, DELETE, and UPDATE each get a
+        WAL commit marker.  Inside BEGIN ... COMMIT, markers wait for COMMIT.
         """
         tokens = tokenize(sql)
         stmt = parse(tokens)
@@ -108,7 +110,10 @@ class Database:
             sync_root_cb=self._sync_root,
         )
         # Autocommit only when we are NOT inside an explicit transaction.
-        if isinstance(stmt, (CreateTable, Insert)) and not self.pager.in_transaction:
+        if (
+            isinstance(stmt, (CreateTable, Insert, Delete, Update))
+            and not self.pager.in_transaction
+        ):
             self.pager.commit()
         return result
 
@@ -192,7 +197,7 @@ class Database:
         self._write_catalog()
 
     def _sync_root(self, table_name: str) -> None:
-        """If a split created a new root, save it in the catalog."""
+        """If a split/merge changed the root, save it in the catalog."""
         info = self.tables[table_name]
         tree = self.trees[table_name]
         if info.root_page != tree.root:

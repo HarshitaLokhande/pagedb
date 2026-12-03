@@ -33,6 +33,9 @@ KEYWORDS = {
     "BEGIN",
     "COMMIT",
     "ROLLBACK",
+    "DELETE",
+    "UPDATE",
+    "SET",
 }
 
 

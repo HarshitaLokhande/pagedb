@@ -85,6 +85,28 @@ class TestFormatResult(unittest.TestCase):
             r"roll",
         )
 
+    def test_delete_result_rowcount(self):
+        text = format_result(
+            {"ok": True, "action": "delete", "table": "users", "rowcount": 3}
+        )
+        self.assertEqual(text, "3 rows deleted")
+
+        text_one = format_result(
+            {"ok": True, "action": "delete", "table": "users", "rowcount": 1}
+        )
+        self.assertEqual(text_one, "1 row deleted")
+
+    def test_update_result_rowcount(self):
+        text = format_result(
+            {"ok": True, "action": "update", "table": "users", "rowcount": 2}
+        )
+        self.assertEqual(text, "2 rows updated")
+
+        text_one = format_result(
+            {"ok": True, "action": "update", "table": "users", "rowcount": 1}
+        )
+        self.assertEqual(text_one, "1 row updated")
+
 
 class TestDotCommands(unittest.TestCase):
     def setUp(self):
