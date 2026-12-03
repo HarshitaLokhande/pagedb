@@ -9,8 +9,8 @@ cheap: find the start leaf, then follow next-leaf pointers.
 Page layout
 -----------
 Page 0          : owned by the Pager (file header).  We never touch it.
-Page 1          : our tiny metadata page — just stores the root page number.
-Page 2 onwards  : B+ tree nodes (leaf or internal).
+Page 1          : metadata — root page number + free-page list head.
+Page 2 onwards  : B+ tree nodes (leaf or internal), or free-list pages.
 
 Every node fits in exactly one PAGE_SIZE (4096-byte) page.
 """
@@ -55,6 +55,10 @@ LEAF_SLOT_SIZE = LEAF_KEY_SIZE + LEAF_VAL_LEN_SIZE + MAX_VALUE_SIZE  # 109
 # How many key/value pairs fit in a leaf?
 LEAF_MAX_KEYS = (PAGE_SIZE - LEAF_HEADER_SIZE) // LEAF_SLOT_SIZE  # 37
 
+# Non-root leaves must keep at least half of the maximum (classic B-tree rule).
+# After a split of MAX+1 keys, each side gets at least this many.
+LEAF_MIN_KEYS = LEAF_MAX_KEYS // 2  # 18
+
 # Internal node: children are page numbers (uint32), keys are int64.
 # Layout:  header | child0 | key0 | child1 | key1 | ... | childN
 # So for N keys there are N+1 children.
@@ -69,6 +73,15 @@ INTERNAL_MAX_KEYS = (
     PAGE_SIZE - INTERNAL_HEADER_SIZE - CHILD_SIZE
 ) // (INTERNAL_KEY_SIZE + CHILD_SIZE)  # 340
 
+# Non-root internal nodes must also stay at least half full.
+INTERNAL_MIN_KEYS = INTERNAL_MAX_KEYS // 2  # 170
+
+# Metadata page layout (page 1), both fields little-endian uint32:
+#   bytes 0-3   : root page number
+#   bytes 4-7   : head of the free-page linked list (0 = empty)
+META_FORMAT = "<II"
+META_SIZE = struct.calcsize(META_FORMAT)  # 8
+
 
 class BPlusTree:
     """
@@ -79,6 +92,8 @@ class BPlusTree:
     insert(key, value)                  add or replace a key
     search(key) -> value or None        exact lookup
     range_scan(start, end) -> list      inclusive sorted range
+    delete(key) -> bool                 remove a key (True if it existed)
+    check_invariants()                  raise AssertionError if tree is corrupt
 
     The SQL layer can also:
     create_new_tree(pager)              allocate a fresh root leaf (no meta page)
@@ -96,6 +111,9 @@ class BPlusTree:
         # Trees owned by Database set this to False and track the root
         # in the catalog instead.
         self._persist_meta = True
+        # Head of the free-page linked list (0 = none).  Only used when
+        # _persist_meta is True; otherwise deleted pages are leaked.
+        self._free_head = 0
 
         # Fresh database: only page 0 (pager header) exists.
         # We need to create metadata + an empty leaf that will be the root.
@@ -106,10 +124,10 @@ class BPlusTree:
             root = pager.allocate_page()
             self.root = root
             self._write_empty_leaf(root, next_leaf=0)
-            self._write_meta(root)
+            self._write_meta(root, free_head=0)
         else:
-            # Reopening an existing tree: read the root from metadata.
-            self.root = self._read_meta()
+            # Reopening an existing tree: read root + free list from metadata.
+            self.root, self._free_head = self._read_meta()
 
     @classmethod
     def create_new_tree(cls, pager: Pager) -> "BPlusTree":
@@ -122,6 +140,7 @@ class BPlusTree:
         tree = cls.__new__(cls)
         tree.pager = pager
         tree._persist_meta = False
+        tree._free_head = 0
         root = pager.allocate_page()
         tree.root = root
         tree._write_empty_leaf(root, next_leaf=0)
@@ -136,6 +155,7 @@ class BPlusTree:
         tree = cls.__new__(cls)
         tree.pager = pager
         tree._persist_meta = False
+        tree._free_head = 0
         tree.root = root_page
         return tree
 
@@ -149,17 +169,19 @@ class BPlusTree:
         # page_count sits at bytes 12-15 of the pager header.
         return struct.unpack_from("<I", header, 12)[0]
 
-    def _write_meta(self, root_page: int) -> None:
-        """Save the root page number into the metadata page."""
+    def _write_meta(self, root_page: int, free_head: Optional[int] = None) -> None:
+        """Save root page number and free-list head into the metadata page."""
+        if free_head is None:
+            free_head = self._free_head
         page = bytearray(PAGE_SIZE)
-        # Just one unsigned int: the root page number.
-        struct.pack_into("<I", page, 0, root_page)
+        struct.pack_into(META_FORMAT, page, 0, root_page, free_head)
         self.pager.write_page(META_PAGE, bytes(page))
 
-    def _read_meta(self) -> int:
-        """Load the root page number from the metadata page."""
+    def _read_meta(self) -> tuple[int, int]:
+        """Load (root_page, free_head) from the metadata page."""
         page = self.pager.read_page(META_PAGE)
-        return struct.unpack_from("<I", page, 0)[0]
+        root_page, free_head = struct.unpack_from(META_FORMAT, page, 0)
+        return root_page, free_head
 
     def _set_root(self, root_page: int) -> None:
         """Update both our in-memory root and the on-disk metadata."""
@@ -167,7 +189,53 @@ class BPlusTree:
         # Only standalone trees write META_PAGE.  Database-owned trees
         # keep the catalog in sync after insert instead.
         if self._persist_meta:
-            self._write_meta(root_page)
+            self._write_meta(root_page, self._free_head)
+
+    # ------------------------------------------------------------------
+    # Free-page list (reuse pages freed by merges)
+    # ------------------------------------------------------------------
+
+    def _allocate_node(self) -> int:
+        """
+        Get a page for a new tree node.
+
+        Prefer a page from the free list (left over from a earlier merge).
+        If the free list is empty, grow the file through the Pager.
+        """
+        if self._persist_meta and self._free_head != 0:
+            page_num = self._free_head
+            # Each free page stores the next free page number in its first
+            # four bytes (0 means end of list).
+            raw = self.pager.read_page(page_num)
+            next_free = struct.unpack_from("<I", raw, 0)[0]
+            self._free_head = next_free
+            self._write_meta(self.root, self._free_head)
+            # Clear the page before handing it to the caller.
+            self.pager.write_page(page_num, b"\x00" * PAGE_SIZE)
+            return page_num
+
+        return self.pager.allocate_page()
+
+    def _free_page(self, page_num: int) -> None:
+        """
+        Return a page to the free list after a merge removes a node.
+
+        Standalone trees store the list head in META_PAGE.  Database-owned
+        trees (_persist_meta=False) have no private metadata page, so we
+        intentionally leak the page for now:
+
+            TODO(day8+): per-table free lists in the catalog for SQL trees.
+        """
+        if not self._persist_meta:
+            # Leak the page (still allocated in the file, never reused).
+            return
+
+        # Push page_num onto the front of the free list.
+        page = bytearray(PAGE_SIZE)
+        struct.pack_into("<I", page, 0, self._free_head)
+        self.pager.write_page(page_num, bytes(page))
+        self._free_head = page_num
+        self._write_meta(self.root, self._free_head)
 
     # ------------------------------------------------------------------
     # Low-level node packing / unpacking
@@ -485,7 +553,7 @@ class BPlusTree:
         left_keys, right_keys = keys[:mid], keys[mid:]
         left_values, right_values = values[:mid], values[mid:]
 
-        right_num = self.pager.allocate_page()
+        right_num = self._allocate_node()
 
         # Left leaf's next pointer now points at the new right leaf.
         # Right leaf inherits the old next pointer.
@@ -536,7 +604,7 @@ class BPlusTree:
         left_children = children[: mid + 1]
         right_children = children[mid + 1 :]
 
-        right_num = self.pager.allocate_page()
+        right_num = self._allocate_node()
         self._internal_write(page_num, left_keys, left_children)
         self._internal_write(right_num, right_keys, right_children)
 
@@ -549,6 +617,604 @@ class BPlusTree:
         Create a brand-new root internal node with one key and two children.
         This is how the tree grows taller.
         """
-        new_root = self.pager.allocate_page()
+        new_root = self._allocate_node()
         self._internal_write(new_root, [separator], [left_page, right_page])
         self._set_root(new_root)
+
+    # ------------------------------------------------------------------
+    # Public API: delete
+    # ------------------------------------------------------------------
+
+    def delete(self, key: int) -> bool:
+        """
+        Remove `key` from the tree.
+
+        Returns True if the key was present and removed, False if missing.
+
+        After removing a key, a leaf (or later an internal node) may have
+        fewer than the minimum number of keys.  We fix that by:
+          1. borrowing one key from a sibling that has extras, or
+          2. merging with a sibling and deleting the separator in the parent,
+             repeating upward if the parent then underflows, and
+          3. if the root is an internal node left with one child, making
+             that child the new root (the tree gets shorter).
+        """
+        root_page = self.pager.read_page(self.root)
+
+        # Fast path: the whole tree is a single leaf (possibly empty).
+        if self._is_leaf(root_page):
+            keys, values, next_leaf = self._leaf_read_all(root_page)
+            for i, k in enumerate(keys):
+                if k == key:
+                    keys.pop(i)
+                    values.pop(i)
+                    self._leaf_write(self.root, keys, values, next_leaf)
+                    return True
+            return False
+
+        # Walk down, remembering (parent_page, child_index) so we can
+        # rebalance after a delete.  Parents are not linked upward on disk.
+        path: list[tuple[int, int]] = []
+        page_num = self.root
+        page = root_page
+
+        while not self._is_leaf(page):
+            keys, children = self._internal_read_all(page)
+            child_index = self._find_child_index(keys, key)
+            path.append((page_num, child_index))
+            page_num = children[child_index]
+            page = self.pager.read_page(page_num)
+
+        # page_num is the leaf that should hold `key`.
+        keys, values, next_leaf = self._leaf_read_all(page)
+        found_at = None
+        for i, k in enumerate(keys):
+            if k == key:
+                found_at = i
+                break
+        if found_at is None:
+            return False
+
+        keys.pop(found_at)
+        values.pop(found_at)
+        self._leaf_write(page_num, keys, values, next_leaf)
+
+        # Enough keys left: still fix the parent separator if we removed
+        # this leaf's old minimum key (keeps separator == right-leaf min).
+        if len(keys) >= LEAF_MIN_KEYS:
+            self._sync_leaf_separator(path, keys)
+            return True
+
+        # Leaf underfull: borrow or merge, then maybe cascade upward.
+        self._rebalance_after_leaf_delete(page_num, path)
+        return True
+
+    def _sync_leaf_separator(
+        self, path: list[tuple[int, int]], leaf_keys: list[int]
+    ) -> None:
+        """
+        Make the parent separator that leads to this leaf equal the leaf's
+        first key.  Child 0 has no separator on its left, so it is skipped.
+        """
+        if not path or not leaf_keys:
+            return
+        parent_num, child_index = path[-1]
+        if child_index == 0:
+            return
+        parent_page = self.pager.read_page(parent_num)
+        parent_keys, parent_children = self._internal_read_all(parent_page)
+        if parent_keys[child_index - 1] != leaf_keys[0]:
+            parent_keys[child_index - 1] = leaf_keys[0]
+            self._internal_write(parent_num, parent_keys, parent_children)
+
+    def _rebalance_after_leaf_delete(
+        self, leaf_num: int, path: list[tuple[int, int]]
+    ) -> None:
+        """
+        Fix an underfull leaf.  `path` is [(ancestor, child_index), ...]
+        from the root down to the leaf's parent (last entry = parent).
+        """
+        if not path:
+            # Should not happen for non-root leaves, but be safe.
+            return
+
+        parent_num, child_index = path[-1]
+        parent_page = self.pager.read_page(parent_num)
+        parent_keys, parent_children = self._internal_read_all(parent_page)
+
+        # --- try borrow from left sibling ---
+        if child_index > 0:
+            left_num = parent_children[child_index - 1]
+            left_page = self.pager.read_page(left_num)
+            left_keys, left_values, left_next = self._leaf_read_all(left_page)
+            if len(left_keys) > LEAF_MIN_KEYS:
+                self._borrow_leaf_from_left(
+                    leaf_num,
+                    left_num,
+                    left_keys,
+                    left_values,
+                    left_next,
+                    parent_num,
+                    parent_keys,
+                    parent_children,
+                    child_index,
+                )
+                return
+
+        # --- try borrow from right sibling ---
+        if child_index < len(parent_children) - 1:
+            right_num = parent_children[child_index + 1]
+            right_page = self.pager.read_page(right_num)
+            right_keys, right_values, right_next = self._leaf_read_all(right_page)
+            if len(right_keys) > LEAF_MIN_KEYS:
+                self._borrow_leaf_from_right(
+                    leaf_num,
+                    right_num,
+                    right_keys,
+                    right_values,
+                    right_next,
+                    parent_num,
+                    parent_keys,
+                    parent_children,
+                    child_index,
+                )
+                return
+
+        # --- merge with a sibling ---
+        if child_index > 0:
+            # Merge current leaf into its left sibling.
+            left_num = parent_children[child_index - 1]
+            self._merge_leaves(
+                keep_num=left_num,
+                drop_num=leaf_num,
+                parent_num=parent_num,
+                parent_keys=parent_keys,
+                parent_children=parent_children,
+                # Separator between left and current is at child_index - 1.
+                sep_index=child_index - 1,
+                path=path,
+            )
+        else:
+            # No left sibling: merge the right sibling into the current leaf.
+            right_num = parent_children[child_index + 1]
+            self._merge_leaves(
+                keep_num=leaf_num,
+                drop_num=right_num,
+                parent_num=parent_num,
+                parent_keys=parent_keys,
+                parent_children=parent_children,
+                # Separator between current and right is at child_index.
+                sep_index=child_index,
+                path=path,
+            )
+
+    def _borrow_leaf_from_left(
+        self,
+        leaf_num: int,
+        left_num: int,
+        left_keys: list[int],
+        left_values: list[bytes],
+        left_next: int,
+        parent_num: int,
+        parent_keys: list[int],
+        parent_children: list[int],
+        child_index: int,
+    ) -> None:
+        """Move the left sibling's last key into the front of this leaf."""
+        page = self.pager.read_page(leaf_num)
+        keys, values, next_leaf = self._leaf_read_all(page)
+
+        # Steal one entry from the end of the left leaf.
+        stolen_key = left_keys.pop()
+        stolen_val = left_values.pop()
+        keys.insert(0, stolen_key)
+        values.insert(0, stolen_val)
+
+        self._leaf_write(left_num, left_keys, left_values, left_next)
+        self._leaf_write(leaf_num, keys, values, next_leaf)
+
+        # Parent separator between left and this leaf = new first key here.
+        parent_keys[child_index - 1] = keys[0]
+        self._internal_write(parent_num, parent_keys, parent_children)
+
+    def _borrow_leaf_from_right(
+        self,
+        leaf_num: int,
+        right_num: int,
+        right_keys: list[int],
+        right_values: list[bytes],
+        right_next: int,
+        parent_num: int,
+        parent_keys: list[int],
+        parent_children: list[int],
+        child_index: int,
+    ) -> None:
+        """Move the right sibling's first key onto the end of this leaf."""
+        page = self.pager.read_page(leaf_num)
+        keys, values, next_leaf = self._leaf_read_all(page)
+
+        stolen_key = right_keys.pop(0)
+        stolen_val = right_values.pop(0)
+        keys.append(stolen_key)
+        values.append(stolen_val)
+
+        self._leaf_write(leaf_num, keys, values, next_leaf)
+        self._leaf_write(right_num, right_keys, right_values, right_next)
+
+        # Separator between this leaf and the right sibling = new right min.
+        parent_keys[child_index] = right_keys[0]
+        # If we deleted this leaf's old minimum before borrowing, refresh
+        # the separator that points *at* this leaf too.
+        if child_index > 0:
+            parent_keys[child_index - 1] = keys[0]
+        self._internal_write(parent_num, parent_keys, parent_children)
+
+    def _merge_leaves(
+        self,
+        keep_num: int,
+        drop_num: int,
+        parent_num: int,
+        parent_keys: list[int],
+        parent_children: list[int],
+        sep_index: int,
+        path: list[tuple[int, int]],
+    ) -> None:
+        """
+        Merge leaf `drop_num` into leaf `keep_num` (keep is the left one).
+
+        Updates the leaf next-pointer chain, frees the dropped page, removes
+        the separator from the parent, and rebalances the parent if needed.
+        """
+        keep_page = self.pager.read_page(keep_num)
+        drop_page = self.pager.read_page(drop_num)
+        keep_keys, keep_values, _keep_next = self._leaf_read_all(keep_page)
+        drop_keys, drop_values, drop_next = self._leaf_read_all(drop_page)
+
+        # All keys of the right leaf move into the left leaf.
+        merged_keys = keep_keys + drop_keys
+        merged_values = keep_values + drop_values
+        assert len(merged_keys) <= LEAF_MAX_KEYS
+
+        # Left leaf now points at whatever the right leaf used to point at.
+        self._leaf_write(keep_num, merged_keys, merged_values, next_leaf=drop_next)
+        self._free_page(drop_num)
+
+        # Keep's minimum may have changed (e.g. we deleted its first key
+        # before merging).  Refresh the separator that points at keep.
+        if sep_index > 0 and merged_keys:
+            parent_keys[sep_index - 1] = merged_keys[0]
+
+        # Remove separator sep_index and the right child (sep_index + 1).
+        parent_keys.pop(sep_index)
+        parent_children.pop(sep_index + 1)
+
+        # Fix the path entry for the parent: after removing a child to the
+        # right of `keep`, the keep child's index is sep_index.
+        path = list(path)
+        path[-1] = (parent_num, sep_index)
+
+        self._fix_parent_after_merge(parent_num, parent_keys, parent_children, path)
+
+    def _fix_parent_after_merge(
+        self,
+        parent_num: int,
+        parent_keys: list[int],
+        parent_children: list[int],
+        path: list[tuple[int, int]],
+    ) -> None:
+        """
+        Write the parent after a child merge.  If the parent underflows,
+        borrow/merge at the internal level; if it is the root with one
+        child, shrink the tree.
+        """
+        # Root with no separators left → only one child → tree gets shorter.
+        if parent_num == self.root:
+            if len(parent_keys) == 0:
+                assert len(parent_children) == 1
+                new_root = parent_children[0]
+                self._set_root(new_root)
+                self._free_page(parent_num)
+            else:
+                self._internal_write(parent_num, parent_keys, parent_children)
+            return
+
+        # Non-root parent still has enough keys.
+        if len(parent_keys) >= INTERNAL_MIN_KEYS:
+            self._internal_write(parent_num, parent_keys, parent_children)
+            return
+
+        # Parent is underfull: write it, then rebalance among siblings.
+        self._internal_write(parent_num, parent_keys, parent_children)
+        # path[-1] is this parent; ancestors are path[:-1].
+        self._rebalance_after_internal_delete(parent_num, path[:-1])
+
+    def _rebalance_after_internal_delete(
+        self, node_num: int, path: list[tuple[int, int]]
+    ) -> None:
+        """
+        Fix an underfull internal node.  Same borrow-then-merge strategy
+        as leaves, but separators move between nodes (not copy).
+        """
+        if not path:
+            return
+
+        parent_num, child_index = path[-1]
+        parent_page = self.pager.read_page(parent_num)
+        parent_keys, parent_children = self._internal_read_all(parent_page)
+
+        node_page = self.pager.read_page(node_num)
+        node_keys, node_children = self._internal_read_all(node_page)
+
+        # --- borrow from left sibling ---
+        if child_index > 0:
+            left_num = parent_children[child_index - 1]
+            left_page = self.pager.read_page(left_num)
+            left_keys, left_children = self._internal_read_all(left_page)
+            if len(left_keys) > INTERNAL_MIN_KEYS:
+                # Separator in parent comes down into this node as its
+                # new first key; left's last key moves up into the parent.
+                sep = parent_keys[child_index - 1]
+                # Last child of left moves to become our first child.
+                stolen_child = left_children.pop()
+                stolen_key = left_keys.pop()
+
+                node_keys.insert(0, sep)
+                node_children.insert(0, stolen_child)
+                parent_keys[child_index - 1] = stolen_key
+
+                self._internal_write(left_num, left_keys, left_children)
+                self._internal_write(node_num, node_keys, node_children)
+                self._internal_write(parent_num, parent_keys, parent_children)
+                return
+
+        # --- borrow from right sibling ---
+        if child_index < len(parent_children) - 1:
+            right_num = parent_children[child_index + 1]
+            right_page = self.pager.read_page(right_num)
+            right_keys, right_children = self._internal_read_all(right_page)
+            if len(right_keys) > INTERNAL_MIN_KEYS:
+                sep = parent_keys[child_index]
+                stolen_child = right_children.pop(0)
+                stolen_key = right_keys.pop(0)
+
+                node_keys.append(sep)
+                node_children.append(stolen_child)
+                parent_keys[child_index] = stolen_key
+
+                self._internal_write(node_num, node_keys, node_children)
+                self._internal_write(right_num, right_keys, right_children)
+                self._internal_write(parent_num, parent_keys, parent_children)
+                return
+
+        # --- merge with a sibling ---
+        if child_index > 0:
+            left_num = parent_children[child_index - 1]
+            self._merge_internals(
+                keep_num=left_num,
+                drop_num=node_num,
+                parent_num=parent_num,
+                parent_keys=parent_keys,
+                parent_children=parent_children,
+                sep_index=child_index - 1,
+                path=path,
+            )
+        else:
+            right_num = parent_children[child_index + 1]
+            self._merge_internals(
+                keep_num=node_num,
+                drop_num=right_num,
+                parent_num=parent_num,
+                parent_keys=parent_keys,
+                parent_children=parent_children,
+                sep_index=child_index,
+                path=path,
+            )
+
+    def _merge_internals(
+        self,
+        keep_num: int,
+        drop_num: int,
+        parent_num: int,
+        parent_keys: list[int],
+        parent_children: list[int],
+        sep_index: int,
+        path: list[tuple[int, int]],
+    ) -> None:
+        """
+        Merge internal node `drop_num` into `keep_num` (keep is on the left).
+
+        The separator between them comes *down* from the parent into the
+        merged node (classic B-tree merge).
+        """
+        keep_page = self.pager.read_page(keep_num)
+        drop_page = self.pager.read_page(drop_num)
+        keep_keys, keep_children = self._internal_read_all(keep_page)
+        drop_keys, drop_children = self._internal_read_all(drop_page)
+
+        sep = parent_keys[sep_index]
+        merged_keys = keep_keys + [sep] + drop_keys
+        merged_children = keep_children + drop_children
+        assert len(merged_keys) <= INTERNAL_MAX_KEYS
+
+        self._internal_write(keep_num, merged_keys, merged_children)
+        self._free_page(drop_num)
+
+        parent_keys.pop(sep_index)
+        parent_children.pop(sep_index + 1)
+
+        path = list(path)
+        path[-1] = (parent_num, sep_index)
+
+        self._fix_parent_after_merge(parent_num, parent_keys, parent_children, path)
+
+    # ------------------------------------------------------------------
+    # Public API: check_invariants
+    # ------------------------------------------------------------------
+
+    def check_invariants(self) -> None:
+        """
+        Verify structural rules of this B+ tree.
+
+        Raises AssertionError with a clear message if something is wrong:
+          - keys sorted inside every node
+          - all leaves at the same depth
+          - every non-root node at least half full
+          - separators correctly bound their child subtrees
+          - the leaf next-pointer chain visits every key in sorted order
+        """
+        root_page = self.pager.read_page(self.root)
+        leaf_depths: list[int] = []
+        all_keys_via_tree: list[int] = []
+
+        self._check_node(
+            self.root,
+            root_page,
+            depth=0,
+            is_root=True,
+            leaf_depths=leaf_depths,
+            collected_keys=all_keys_via_tree,
+            min_allowed=None,
+            max_allowed=None,
+        )
+
+        # All leaves must sit at one depth.
+        assert leaf_depths, "tree has no leaves"
+        assert len(set(leaf_depths)) == 1, (
+            f"leaves at different depths: {leaf_depths}"
+        )
+
+        # Walk the leaf linked list and compare with keys found by DFS.
+        chain_keys = self._collect_keys_via_leaf_chain()
+        assert chain_keys == all_keys_via_tree, (
+            "leaf chain keys do not match tree traversal order"
+        )
+        assert chain_keys == sorted(chain_keys), "leaf chain is not sorted"
+        assert len(chain_keys) == len(set(chain_keys)), "duplicate keys in tree"
+
+    def _check_node(
+        self,
+        page_num: int,
+        page: bytes,
+        depth: int,
+        is_root: bool,
+        leaf_depths: list[int],
+        collected_keys: list[int],
+        min_allowed: Optional[int],
+        max_allowed: Optional[int],
+    ) -> None:
+        """Recursive helper for check_invariants."""
+        nkeys = self._num_keys(page)
+
+        if self._is_leaf(page):
+            leaf_depths.append(depth)
+            keys, _values, _next = self._leaf_read_all(page)
+
+            assert keys == sorted(keys), f"leaf {page_num} keys not sorted: {keys}"
+            if not is_root:
+                assert nkeys >= LEAF_MIN_KEYS, (
+                    f"leaf {page_num} underfull: {nkeys} < {LEAF_MIN_KEYS}"
+                )
+            assert nkeys <= LEAF_MAX_KEYS, (
+                f"leaf {page_num} overflow: {nkeys} > {LEAF_MAX_KEYS}"
+            )
+
+            for k in keys:
+                if min_allowed is not None:
+                    assert k >= min_allowed, (
+                        f"leaf {page_num} key {k} < min {min_allowed}"
+                    )
+                if max_allowed is not None:
+                    assert k < max_allowed, (
+                        f"leaf {page_num} key {k} >= max {max_allowed}"
+                    )
+            collected_keys.extend(keys)
+            return
+
+        # Internal node.
+        keys, children = self._internal_read_all(page)
+        assert keys == sorted(keys), (
+            f"internal {page_num} keys not sorted: {keys}"
+        )
+        assert len(children) == len(keys) + 1
+        if not is_root:
+            assert nkeys >= INTERNAL_MIN_KEYS, (
+                f"internal {page_num} underfull: {nkeys} < {INTERNAL_MIN_KEYS}"
+            )
+        assert nkeys <= INTERNAL_MAX_KEYS, (
+            f"internal {page_num} overflow: {nkeys} > {INTERNAL_MAX_KEYS}"
+        )
+        # Root may be underfull, but must have at least one key if it is
+        # internal (otherwise it should have been shrunk to its child).
+        if is_root:
+            assert nkeys >= 1, "internal root has no keys"
+
+        for i, child_num in enumerate(children):
+            # Child i holds keys in [lower, upper):
+            #   lower = keys[i-1] if i > 0 else min_allowed
+            #   upper = keys[i]   if i < len(keys) else max_allowed
+            lower = keys[i - 1] if i > 0 else min_allowed
+            upper = keys[i] if i < len(keys) else max_allowed
+
+            child_page = self.pager.read_page(child_num)
+            self._check_node(
+                child_num,
+                child_page,
+                depth=depth + 1,
+                is_root=False,
+                leaf_depths=leaf_depths,
+                collected_keys=collected_keys,
+                min_allowed=lower,
+                max_allowed=upper,
+            )
+
+            # Separator must match the child's key range: the smallest key
+            # in the right subtree should be >= the separator, and the
+            # largest in the left subtree should be < the separator.
+            # The recursive bounds already enforce that; additionally check
+            # that each separator equals the minimum key in its right child
+            # subtree when the right child is a leaf (tight B+ leaf rule).
+            if i < len(keys):
+                right_min = self._subtree_min_key(children[i + 1])
+                assert right_min is not None
+                assert keys[i] <= right_min, (
+                    f"separator {keys[i]} > right min {right_min} "
+                    f"at internal {page_num}"
+                )
+                # With our insert/borrow rules separators are copied from
+                # the right leaf's first key, so they should match exactly
+                # when the right child is a leaf.
+                right_page = self.pager.read_page(children[i + 1])
+                if self._is_leaf(right_page):
+                    assert keys[i] == right_min, (
+                        f"separator {keys[i]} != right leaf min {right_min} "
+                        f"at internal {page_num}"
+                    )
+
+    def _subtree_min_key(self, page_num: int) -> Optional[int]:
+        """Smallest key in the subtree rooted at page_num (None if empty)."""
+        page = self.pager.read_page(page_num)
+        while not self._is_leaf(page):
+            _, children = self._internal_read_all(page)
+            page_num = children[0]
+            page = self.pager.read_page(page_num)
+        keys, _, _ = self._leaf_read_all(page)
+        if not keys:
+            return None
+        return keys[0]
+
+    def _collect_keys_via_leaf_chain(self) -> list[int]:
+        """Follow next-leaf pointers from the left-most leaf; return all keys."""
+        page_num = self.root
+        page = self.pager.read_page(page_num)
+        while not self._is_leaf(page):
+            _, children = self._internal_read_all(page)
+            page_num = children[0]
+            page = self.pager.read_page(page_num)
+
+        keys: list[int] = []
+        while page_num != 0:
+            page = self.pager.read_page(page_num)
+            leaf_keys, _, next_leaf = self._leaf_read_all(page)
+            keys.extend(leaf_keys)
+            page_num = next_leaf
+        return keys
