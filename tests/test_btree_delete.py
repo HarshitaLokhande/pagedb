@@ -350,6 +350,79 @@ class TestBPlusTreeDelete(unittest.TestCase):
         finally:
             pager.close()
 
+    def _assert_tree_matches_dict(self, tree: BPlusTree, reference: dict):
+        """Compare the whole tree against a plain dict (search + range_scan)."""
+        for key, value in reference.items():
+            self.assertEqual(tree.search(key), value)
+        # Spot-check a few missing keys around the space.
+        for key in (-1, 10**9):
+            if key not in reference:
+                self.assertIsNone(tree.search(key))
+        if reference:
+            lo, hi = min(reference), max(reference)
+            scanned = tree.range_scan(lo, hi)
+            expected = sorted(reference.items())
+            self.assertEqual(scanned, expected)
+        else:
+            self.assertEqual(tree.range_scan(0, 10_000), [])
+
+    def _run_randomized_mixed_ops(self, seed: int, num_ops: int = 20_000):
+        """
+        One tree, mixed insert / delete / search for num_ops steps.
+        Compare against a dict after every batch; check_invariants each batch.
+        """
+        # Fresh file per seed so runs stay independent.
+        if os.path.exists(self.path):
+            os.remove(self.path)
+        wal = self.path + "-wal"
+        if os.path.exists(wal):
+            os.remove(wal)
+
+        pager, tree = self._open_tree()
+        try:
+            rng = random.Random(seed)
+            reference: dict[int, bytes] = {}
+            # Bounded key space so deletes/searches hit existing keys often.
+            key_space = 2_000
+            batch_size = 100
+
+            for i in range(num_ops):
+                op = rng.choice(("insert", "delete", "search"))
+                key = rng.randrange(key_space)
+
+                if op == "insert":
+                    value = f"v{key}-{i}".encode()
+                    tree.insert(key, value)
+                    reference[key] = value
+                elif op == "delete":
+                    deleted = tree.delete(key)
+                    self.assertEqual(deleted, key in reference)
+                    reference.pop(key, None)
+                else:  # search
+                    self.assertEqual(tree.search(key), reference.get(key))
+
+                if (i + 1) % batch_size == 0:
+                    tree.check_invariants()
+                    self._assert_tree_matches_dict(tree, reference)
+
+            tree.check_invariants()
+            self._assert_tree_matches_dict(tree, reference)
+        finally:
+            pager.close()
+
+    @unittest.skipIf(
+        os.environ.get("PAGEDB_SKIP_SLOW") == "1",
+        "slow randomized mixed-ops test skipped",
+    )
+    def test_randomized_mixed_ops_three_seeds(self):
+        """
+        20,000 mixed insert/delete/search ops vs a dict, with check_invariants
+        every 100 ops. Runs with three fixed seeds for coverage.
+        """
+        for seed in (42, 12345, 98765):
+            with self.subTest(seed=seed):
+                self._run_randomized_mixed_ops(seed)
+
     # ------------------------------------------------------------------
     # Persistence after deletes
     # ------------------------------------------------------------------
