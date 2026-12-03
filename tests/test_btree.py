@@ -7,6 +7,8 @@ import random
 import tempfile
 import unittest
 
+import pytest
+
 from pagedb_core.btree import BPlusTree
 from pagedb_core.pager import Pager
 
@@ -53,6 +55,7 @@ class TestBPlusTree(unittest.TestCase):
     # Large random insert then search everything
     # ------------------------------------------------------------------
 
+    @pytest.mark.slow
     def test_insert_10000_random_keys_then_search_all(self):
         """Insert 10,000 keys in random order, then search every one."""
         pager, tree = self._open_tree()

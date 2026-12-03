@@ -13,6 +13,11 @@ Page 1          : metadata — root page number + free-page list head.
 Page 2 onwards  : B+ tree nodes (leaf or internal), or free-list pages.
 
 Every node fits in exactly one PAGE_SIZE (4096-byte) page.
+
+Leaf pages use a variable-length layout: a small header, a slot directory
+growing from the front (key + offset + length per record), and record
+payload bytes growing from the back of the page.  Internal nodes still
+use fixed-size key/child slots.
 """
 
 import struct
@@ -27,7 +32,7 @@ from pagedb_core.pager import PAGE_SIZE, Pager
 # Metadata always lives on page 1 so we can find the root after a reopen.
 META_PAGE = 1
 
-# Values may be at most this many bytes.
+# Values may be at most this many bytes (raised in a later step).
 MAX_VALUE_SIZE = 100
 
 # Node header flags / sizes.
@@ -36,28 +41,60 @@ MAX_VALUE_SIZE = 100
 NODE_TYPE_LEAF = 1
 NODE_TYPE_INTERNAL = 0
 
-# Leaf-only extra header field:
-#   bytes 3-6   : next leaf page number (uint32, 0 means "no next leaf")
-LEAF_HEADER_FORMAT = "<BHI"  # type, num_keys, next_leaf
-LEAF_HEADER_SIZE = struct.calcsize(LEAF_HEADER_FORMAT)  # 7
+# Leaf header:
+#   bytes 0     : node type
+#   bytes 1-2   : num_keys (uint16)
+#   bytes 3-6   : next leaf page number (uint32, 0 = none)
+#   bytes 7-8   : free_start (uint16) — lowest offset of record data
+#                 (PAGE_SIZE when the leaf is empty)
+#
+# After the header, a *slot directory* grows forward (one entry per record).
+# Record *payload bytes* grow backward from the end of the page.
+# Free space sits in the middle between them.
+LEAF_HEADER_FORMAT = "<BHIH"  # type, num_keys, next_leaf, free_start
+LEAF_HEADER_SIZE = struct.calcsize(LEAF_HEADER_FORMAT)  # 9
 
 # Internal header (no next-leaf pointer):
 INTERNAL_HEADER_FORMAT = "<BH"  # type, num_keys
 INTERNAL_HEADER_SIZE = struct.calcsize(INTERNAL_HEADER_FORMAT)  # 3
 
-# One leaf slot: key (int64) + value length (uint8) + value bytes (fixed 100).
-# Using a fixed slot size keeps the code simple for learning.
-LEAF_KEY_FORMAT = "<q"  # signed 64-bit key
-LEAF_KEY_SIZE = struct.calcsize(LEAF_KEY_FORMAT)  # 8
-LEAF_VAL_LEN_SIZE = 1
-LEAF_SLOT_SIZE = LEAF_KEY_SIZE + LEAF_VAL_LEN_SIZE + MAX_VALUE_SIZE  # 109
+# One leaf slot-directory entry: key + offset of value + length of value.
+# The actual value bytes live near the end of the page, not in the slot.
+LEAF_SLOT_FORMAT = "<qHH"  # key (int64), offset (uint16), length (uint16)
+LEAF_SLOT_ENTRY_SIZE = struct.calcsize(LEAF_SLOT_FORMAT)  # 12
 
-# How many key/value pairs fit in a leaf?
-LEAF_MAX_KEYS = (PAGE_SIZE - LEAF_HEADER_SIZE) // LEAF_SLOT_SIZE  # 37
+# Bytes available for slot directory + record payloads.
+LEAF_USABLE = PAGE_SIZE - LEAF_HEADER_SIZE  # 4087
 
-# Non-root leaves must keep at least half of the maximum (classic B-tree rule).
-# After a split of MAX+1 keys, each side gets at least this many.
-LEAF_MIN_KEYS = LEAF_MAX_KEYS // 2  # 18
+# Largest single record costs this many bytes (slot entry + max value).
+LEAF_MAX_ENTRY_BYTES = LEAF_SLOT_ENTRY_SIZE + MAX_VALUE_SIZE  # 112
+
+# Absolute max keys if every value is empty (directory-only limit).
+LEAF_MAX_KEYS = LEAF_USABLE // LEAF_SLOT_ENTRY_SIZE  # 340
+
+# Minimum occupied bytes for a non-root leaf.
+# Ideal is half the usable space; we subtract one max-sized entry of slack
+# so a barely-overfull page can split ~50/50 without failing invariants
+# (variable sizes + integer division make a strict half awkward).
+LEAF_MIN_BYTES = LEAF_USABLE // 2 - LEAF_MAX_ENTRY_BYTES
+
+
+def max_leaf_keys(value_len: int = 0) -> int:
+    """
+    How many equal-sized values of `value_len` fit in one leaf page?
+
+    Useful for tests that need to force a split by byte capacity.
+    """
+    if value_len < 0 or value_len > MAX_VALUE_SIZE:
+        raise ValueError(f"value_len must be 0..{MAX_VALUE_SIZE}")
+    per = LEAF_SLOT_ENTRY_SIZE + value_len
+    return LEAF_USABLE // per
+
+
+def leaf_used_bytes(keys: list[int], values: list[bytes]) -> int:
+    """Total bytes a leaf would need for this key/value list (dir + data)."""
+    return len(keys) * LEAF_SLOT_ENTRY_SIZE + sum(len(v) for v in values)
+
 
 # Internal node: children are page numbers (uint32), keys are int64.
 # Layout:  header | child0 | key0 | child1 | key1 | ... | childN
@@ -244,7 +281,16 @@ class BPlusTree:
     def _write_empty_leaf(self, page_num: int, next_leaf: int = 0) -> None:
         """Create a brand-new empty leaf page."""
         page = bytearray(PAGE_SIZE)
-        struct.pack_into(LEAF_HEADER_FORMAT, page, 0, NODE_TYPE_LEAF, 0, next_leaf)
+        # free_start = PAGE_SIZE means "no record data yet".
+        struct.pack_into(
+            LEAF_HEADER_FORMAT,
+            page,
+            0,
+            NODE_TYPE_LEAF,
+            0,
+            next_leaf,
+            PAGE_SIZE,
+        )
         self.pager.write_page(page_num, bytes(page))
 
     def _is_leaf(self, page: bytes) -> bool:
@@ -261,20 +307,69 @@ class BPlusTree:
         """Page number of the next leaf to the right (0 = none)."""
         return struct.unpack_from("<I", page, 3)[0]
 
-    def _leaf_slot_offset(self, index: int) -> int:
-        """Byte offset where leaf slot `index` begins."""
-        return LEAF_HEADER_SIZE + index * LEAF_SLOT_SIZE
+    def _leaf_free_start(self, page: bytes) -> int:
+        """Lowest offset of record payload bytes (PAGE_SIZE if empty)."""
+        return struct.unpack_from("<H", page, 7)[0]
+
+    def _leaf_slot_dir_offset(self, index: int) -> int:
+        """Byte offset of slot-directory entry `index`."""
+        return LEAF_HEADER_SIZE + index * LEAF_SLOT_ENTRY_SIZE
+
+    def _leaf_used_bytes(self, keys: list[int], values: list[bytes]) -> int:
+        """Bytes needed for these records (slot directory + payloads)."""
+        return leaf_used_bytes(keys, values)
+
+    def _leaf_fits(self, keys: list[int], values: list[bytes]) -> bool:
+        """True if this key/value list fits in one leaf page."""
+        return self._leaf_used_bytes(keys, values) <= LEAF_USABLE
+
+    def _leaf_is_underfull(self, keys: list[int], values: list[bytes]) -> bool:
+        """
+        True if a non-root leaf should borrow or merge.
+
+        We compare occupied bytes against LEAF_MIN_BYTES (≈ half page,
+        with a little slack for variable-length splits).
+        """
+        return self._leaf_used_bytes(keys, values) < LEAF_MIN_BYTES
+
+    def _leaf_can_spare(
+        self, keys: list[int], values: list[bytes], index: int
+    ) -> bool:
+        """True if removing entry `index` still leaves the leaf ≥ minimum."""
+        if len(keys) <= 1:
+            return False
+        used = self._leaf_used_bytes(keys, values)
+        after = used - LEAF_SLOT_ENTRY_SIZE - len(values[index])
+        return after >= LEAF_MIN_BYTES
+
+    def _leaf_split_mid(self, keys: list[int], values: list[bytes]) -> int:
+        """
+        Choose a split index so left/right sides have roughly equal bytes.
+
+        Returns `mid` such that left = keys[:mid], right = keys[mid:].
+        Both sides get at least one key.
+        """
+        assert len(keys) >= 2
+        total = self._leaf_used_bytes(keys, values)
+        target = total // 2
+        acc = 0
+        # Leave at least one key on the right (stop before the last key).
+        mid = 1
+        for i in range(len(keys) - 1):
+            acc += LEAF_SLOT_ENTRY_SIZE + len(values[i])
+            mid = i + 1
+            if acc >= target:
+                break
+        return mid
 
     def _leaf_get_key(self, page: bytes, index: int) -> int:
-        off = self._leaf_slot_offset(index)
-        return struct.unpack_from(LEAF_KEY_FORMAT, page, off)[0]
+        off = self._leaf_slot_dir_offset(index)
+        return struct.unpack_from("<q", page, off)[0]
 
     def _leaf_get_value(self, page: bytes, index: int) -> bytes:
-        off = self._leaf_slot_offset(index)
-        # Skip the key, read the length byte, then the value bytes.
-        val_len = page[off + LEAF_KEY_SIZE]
-        start = off + LEAF_KEY_SIZE + LEAF_VAL_LEN_SIZE
-        return bytes(page[start : start + val_len])
+        off = self._leaf_slot_dir_offset(index)
+        _key, val_off, val_len = struct.unpack_from(LEAF_SLOT_FORMAT, page, off)
+        return bytes(page[val_off : val_off + val_len])
 
     def _leaf_read_all(self, page: bytes) -> tuple[list[int], list[bytes], int]:
         """Return (keys, values, next_leaf) for a leaf page."""
@@ -290,28 +385,64 @@ class BPlusTree:
         values: list[bytes],
         next_leaf: int,
     ) -> None:
-        """Serialize a leaf's keys/values into a page and write it."""
+        """
+        Serialize a leaf's keys/values into a page and write it.
+
+        Layout:
+          [header][slot0][slot1]...[slotN][ free ][...data1][data0]
+                                            ^
+                                       free_start
+
+        Rewriting the whole page packs records tightly, so deletes and
+        shorter updates automatically reclaim space (no separate compact
+        pass needed).
+        """
         assert len(keys) == len(values)
-        assert len(keys) <= LEAF_MAX_KEYS
+        if not self._leaf_fits(keys, values):
+            raise ValueError(
+                f"Leaf contents too large: "
+                f"{self._leaf_used_bytes(keys, values)} bytes "
+                f"(usable {LEAF_USABLE})"
+            )
 
         page = bytearray(PAGE_SIZE)
-        struct.pack_into(
-            LEAF_HEADER_FORMAT, page, 0, NODE_TYPE_LEAF, len(keys), next_leaf
-        )
 
-        for i, (key, value) in enumerate(zip(keys, values)):
+        # Pack payloads from the end of the page backward.
+        data_cursor = PAGE_SIZE
+        offsets: list[int] = []
+        for value in values:
             if len(value) > MAX_VALUE_SIZE:
                 raise ValueError(
                     f"Value too large: {len(value)} bytes "
                     f"(max {MAX_VALUE_SIZE})"
                 )
-            off = self._leaf_slot_offset(i)
-            struct.pack_into(LEAF_KEY_FORMAT, page, off, key)
-            page[off + LEAF_KEY_SIZE] = len(value)
-            page[
-                off + LEAF_KEY_SIZE + LEAF_VAL_LEN_SIZE
-                : off + LEAF_KEY_SIZE + LEAF_VAL_LEN_SIZE + len(value)
-            ] = value
+            data_cursor -= len(value)
+            page[data_cursor : data_cursor + len(value)] = value
+            offsets.append(data_cursor)
+
+        free_start = data_cursor
+        dir_end = LEAF_HEADER_SIZE + len(keys) * LEAF_SLOT_ENTRY_SIZE
+        assert dir_end <= free_start, "slot directory collided with record data"
+
+        struct.pack_into(
+            LEAF_HEADER_FORMAT,
+            page,
+            0,
+            NODE_TYPE_LEAF,
+            len(keys),
+            next_leaf,
+            free_start,
+        )
+
+        for i, (key, value) in enumerate(zip(keys, values)):
+            struct.pack_into(
+                LEAF_SLOT_FORMAT,
+                page,
+                self._leaf_slot_dir_offset(i),
+                key,
+                offsets[i],
+                len(value),
+            )
 
         self.pager.write_page(page_num, bytes(page))
 
@@ -484,19 +615,21 @@ class BPlusTree:
         if self._is_leaf(root_page):
             self._insert_into_leaf(self.root, key, value)
             # If the root leaf overflowed, _insert_into_leaf already
-            # split it and created a new root via _split_root_leaf.
+            # split it and created a new root via _grow_new_root.
+            # Root may be underfull after a shrink; that is allowed.
             return
 
-        # General case: walk down, remembering the path of internal nodes
-        # so we can push separator keys upward after a split.
-        path: list[int] = []  # page numbers of internal nodes from root down
+        # General case: walk down, remembering (parent, child_index) so we
+        # can push separator keys upward after a split *and* rebalance if
+        # a shorter replacement underfills the leaf.
+        path: list[tuple[int, int]] = []
         page_num = self.root
         page = root_page
 
         while not self._is_leaf(page):
-            path.append(page_num)
             keys, children = self._internal_read_all(page)
             child_index = self._find_child_index(keys, key)
+            path.append((page_num, child_index))
             page_num = children[child_index]
             page = self.pager.read_page(page_num)
 
@@ -504,8 +637,9 @@ class BPlusTree:
         split_info = self._insert_into_leaf(page_num, key, value)
 
         # Bubble splits upward as far as needed.
-        while split_info is not None and path:
-            parent_num = path.pop()
+        split_path = [parent_num for parent_num, _ in path]
+        while split_info is not None and split_path:
+            parent_num = split_path.pop()
             sep_key, right_page = split_info
             split_info = self._insert_into_internal(
                 parent_num, sep_key, right_page
@@ -515,6 +649,17 @@ class BPlusTree:
         if split_info is not None:
             sep_key, right_page = split_info
             self._grow_new_root(sep_key, self.root, right_page)
+            return
+
+        # A replace with a *shorter* value can leave a non-root leaf
+        # underfull by bytes — same fix as after delete.
+        leaf_page = self.pager.read_page(page_num)
+        # The leaf may have been replaced by a split above; only check
+        # when no split happened (split_info path already returned).
+        if self._is_leaf(leaf_page):
+            keys, values, _ = self._leaf_read_all(leaf_page)
+            if self._leaf_is_underfull(keys, values):
+                self._rebalance_after_leaf_delete(page_num, path)
 
     def _insert_into_leaf(
         self, leaf_num: int, key: int, value: bytes
@@ -522,34 +667,38 @@ class BPlusTree:
         """
         Insert into a leaf.  Returns None on a normal insert, or
         (separator_key, new_right_page) if the leaf had to split.
+
+        "Full" means the next record does not fit by *bytes*, not by key
+        count.  Updating an existing key to a longer value can also force
+        a split.
         """
         page = self.pager.read_page(leaf_num)
         keys, values, next_leaf = self._leaf_read_all(page)
 
-        # Replace existing key?
+        # Replace existing key, or insert a new one in sorted order.
+        replaced = False
         for i, k in enumerate(keys):
             if k == key:
                 values[i] = value
-                self._leaf_write(leaf_num, keys, values, next_leaf)
-                return None
+                replaced = True
+                break
+        if not replaced:
+            insert_at = 0
+            while insert_at < len(keys) and keys[insert_at] < key:
+                insert_at += 1
+            keys.insert(insert_at, key)
+            values.insert(insert_at, value)
 
-        # Find sorted insertion point.
-        insert_at = 0
-        while insert_at < len(keys) and keys[insert_at] < key:
-            insert_at += 1
-        keys.insert(insert_at, key)
-        values.insert(insert_at, value)
-
-        # Still fits?  Just write it back.
-        if len(keys) <= LEAF_MAX_KEYS:
+        # Still fits by bytes?  Just write it back (also compacts the page).
+        if self._leaf_fits(keys, values):
             self._leaf_write(leaf_num, keys, values, next_leaf)
             return None
 
         # --- split the leaf ---
-        # Left keeps the smaller half; right gets the rest.
+        # Balance by occupied bytes so both sides stay near half full.
         # The first key of the right half is copied up as the separator
         # (standard B+ tree leaf split — the key also stays in the right leaf).
-        mid = len(keys) // 2
+        mid = self._leaf_split_mid(keys, values)
         left_keys, right_keys = keys[:mid], keys[mid:]
         left_values, right_values = values[:mid], values[mid:]
 
@@ -677,11 +826,12 @@ class BPlusTree:
 
         keys.pop(found_at)
         values.pop(found_at)
+        # Rewrite packs remaining records tightly (reclaims payload space).
         self._leaf_write(page_num, keys, values, next_leaf)
 
-        # Enough keys left: still fix the parent separator if we removed
+        # Enough bytes left: still fix the parent separator if we removed
         # this leaf's old minimum key (keeps separator == right-leaf min).
-        if len(keys) >= LEAF_MIN_KEYS:
+        if not self._leaf_is_underfull(keys, values):
             self._sync_leaf_separator(path, keys)
             return True
 
@@ -722,12 +872,19 @@ class BPlusTree:
         parent_page = self.pager.read_page(parent_num)
         parent_keys, parent_children = self._internal_read_all(parent_page)
 
-        # --- try borrow from left sibling ---
+        # --- try borrow from left sibling (may need several entries) ---
+        # One steal may not restore LEAF_MIN_BYTES when values vary in size.
         if child_index > 0:
             left_num = parent_children[child_index - 1]
-            left_page = self.pager.read_page(left_num)
-            left_keys, left_values, left_next = self._leaf_read_all(left_page)
-            if len(left_keys) > LEAF_MIN_KEYS:
+            while True:
+                left_page = self.pager.read_page(left_num)
+                left_keys, left_values, left_next = self._leaf_read_all(left_page)
+                if not self._leaf_can_spare(
+                    left_keys, left_values, len(left_keys) - 1
+                ):
+                    break
+                parent_page = self.pager.read_page(parent_num)
+                parent_keys, parent_children = self._internal_read_all(parent_page)
                 self._borrow_leaf_from_left(
                     leaf_num,
                     left_num,
@@ -739,14 +896,26 @@ class BPlusTree:
                     parent_children,
                     child_index,
                 )
-                return
+                leaf_keys, leaf_values, _ = self._leaf_read_all(
+                    self.pager.read_page(leaf_num)
+                )
+                if not self._leaf_is_underfull(leaf_keys, leaf_values):
+                    return
 
-        # --- try borrow from right sibling ---
+        # --- try borrow from right sibling (may need several entries) ---
+        parent_page = self.pager.read_page(parent_num)
+        parent_keys, parent_children = self._internal_read_all(parent_page)
         if child_index < len(parent_children) - 1:
             right_num = parent_children[child_index + 1]
-            right_page = self.pager.read_page(right_num)
-            right_keys, right_values, right_next = self._leaf_read_all(right_page)
-            if len(right_keys) > LEAF_MIN_KEYS:
+            while True:
+                right_page = self.pager.read_page(right_num)
+                right_keys, right_values, right_next = self._leaf_read_all(
+                    right_page
+                )
+                if not self._leaf_can_spare(right_keys, right_values, 0):
+                    break
+                parent_page = self.pager.read_page(parent_num)
+                parent_keys, parent_children = self._internal_read_all(parent_page)
                 self._borrow_leaf_from_right(
                     leaf_num,
                     right_num,
@@ -758,7 +927,16 @@ class BPlusTree:
                     parent_children,
                     child_index,
                 )
-                return
+                leaf_keys, leaf_values, _ = self._leaf_read_all(
+                    self.pager.read_page(leaf_num)
+                )
+                if not self._leaf_is_underfull(leaf_keys, leaf_values):
+                    return
+
+        # Reload parent before merge (borrows only change separators).
+        parent_page = self.pager.read_page(parent_num)
+        parent_keys, parent_children = self._internal_read_all(parent_page)
+        child_index = parent_children.index(leaf_num)
 
         # --- merge with a sibling ---
         if child_index > 0:
@@ -871,9 +1049,12 @@ class BPlusTree:
         drop_keys, drop_values, drop_next = self._leaf_read_all(drop_page)
 
         # All keys of the right leaf move into the left leaf.
+        # Two underfull leaves must fit: each is below ~half usable bytes.
         merged_keys = keep_keys + drop_keys
         merged_values = keep_values + drop_values
-        assert len(merged_keys) <= LEAF_MAX_KEYS
+        assert self._leaf_fits(merged_keys, merged_values), (
+            "merged leaf does not fit by bytes"
+        )
 
         # Left leaf now points at whatever the right leaf used to point at.
         self._leaf_write(keep_num, merged_keys, merged_values, next_leaf=drop_next)
@@ -1058,7 +1239,8 @@ class BPlusTree:
         Raises AssertionError with a clear message if something is wrong:
           - keys sorted inside every node
           - all leaves at the same depth
-          - every non-root node at least half full
+          - every non-root leaf at least ~half full by *bytes*
+          - every non-root internal node at least half full by key count
           - separators correctly bound their child subtrees
           - the leaf next-pointer chain visits every key in sorted order
         """
@@ -1107,15 +1289,20 @@ class BPlusTree:
 
         if self._is_leaf(page):
             leaf_depths.append(depth)
-            keys, _values, _next = self._leaf_read_all(page)
+            keys, values, _next = self._leaf_read_all(page)
+            used = self._leaf_used_bytes(keys, values)
 
             assert keys == sorted(keys), f"leaf {page_num} keys not sorted: {keys}"
             if not is_root:
-                assert nkeys >= LEAF_MIN_KEYS, (
-                    f"leaf {page_num} underfull: {nkeys} < {LEAF_MIN_KEYS}"
+                assert used >= LEAF_MIN_BYTES, (
+                    f"leaf {page_num} underfull: {used} bytes "
+                    f"< min {LEAF_MIN_BYTES}"
                 )
+            assert used <= LEAF_USABLE, (
+                f"leaf {page_num} overflow: {used} bytes > usable {LEAF_USABLE}"
+            )
             assert nkeys <= LEAF_MAX_KEYS, (
-                f"leaf {page_num} overflow: {nkeys} > {LEAF_MAX_KEYS}"
+                f"leaf {page_num} too many keys: {nkeys} > {LEAF_MAX_KEYS}"
             )
 
             for k in keys:

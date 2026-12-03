@@ -183,9 +183,13 @@ class TestWal(unittest.TestCase):
         pager.close()
 
         # Grow the logical page count in a page-0 image, and prepare page 1.
+        from pagedb_core.pager import FORMAT_VERSION
+
         header = bytearray(b"\x00" * PAGE_SIZE)
         header[0:8] = b"PAGEDB01"
-        struct.pack_into("<II", header, 8, PAGE_SIZE, 2)  # page_count = 2
+        struct.pack_into(
+            "<III", header, 8, PAGE_SIZE, 2, FORMAT_VERSION
+        )  # page_count = 2
         page1 = b"Z" * PAGE_SIZE
 
         # Write ONLY to the WAL (skip the main-file write — the "crash").

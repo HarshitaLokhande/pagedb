@@ -41,7 +41,7 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 |-------|------|
 | **CLI** | Interactive SQL shell |
 | **Database / SQL** | Tokenize, parse, and run `CREATE` / `INSERT` / `SELECT` / `DELETE` / `UPDATE` / `BEGIN` / `COMMIT` / `ROLLBACK` |
-| **B+ tree** | Primary-key index; point lookup, range scan, leaf splits, delete with borrow/merge |
+| **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge |
 | **Pager** | Fixed-size pages, cache, allocate; defers main-file writes inside a transaction |
 | **WAL** | Log pages before writing the main file; redo on open; one fsync per COMMIT batch |
 
@@ -133,10 +133,16 @@ slower.
 ## Limitations and tradeoffs
 
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
-- **Fixed 100-byte values** — non-key columns are packed into a value blob capped
-  at `MAX_VALUE_SIZE` (100 bytes).
+- **Variable-length values, 100-byte cap** — leaf pages pack records with a slot
+  directory (key + offset + length) and payloads growing from the end of the
+  page. Values may be any length up to `MAX_VALUE_SIZE` (100 bytes); tiny values
+  pack more tightly than the old fixed-slot layout. Leaves split/merge by
+  *bytes used*, not by key count.
 - **No updating the primary key** — `UPDATE ... SET id = ...` is rejected; change
   non-key columns only. To “move” a key, delete the old row and insert a new one.
+- **No old-file compatibility** — the file header carries a format version.
+  Databases from before variable-length leaves are rejected with
+  “unsupported file format version”.
 - **DELETE / UPDATE need a WHERE** — bare `DELETE FROM t` / `UPDATE t SET ...`
   without `WHERE` is not supported.
 - **SQL tree free pages** — B+ tree delete rebalances and can free pages for

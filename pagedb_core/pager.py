@@ -24,13 +24,19 @@ PAGE_SIZE = 4096
 # Magic string written at the start of page 0 so we can recognize our files.
 MAGIC = b"PAGEDB01"
 
+# On-disk format version.  Bumped when the page layout changes in a
+# way that old files cannot be read (e.g. variable-length leaf records).
+# Version 0 / missing = pre-variable-record files (no longer supported).
+FORMAT_VERSION = 2
+
 # Header layout inside page 0:
-#   bytes 0-7   : MAGIC          (8 bytes)
-#   bytes 8-11  : page_size      (unsigned int, little-endian)
-#   bytes 12-15 : page_count     (unsigned int, little-endian)
+#   bytes 0-7   : MAGIC           (8 bytes)
+#   bytes 8-11  : page_size       (unsigned int, little-endian)
+#   bytes 12-15 : page_count      (unsigned int, little-endian)
+#   bytes 16-19 : format_version  (unsigned int, little-endian)
 # "<"  = little-endian, "8s" = 8-byte string, "I" = unsigned 32-bit int
-HEADER_FORMAT = "<8sII"
-HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 16 bytes
+HEADER_FORMAT = "<8sIII"
+HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 20 bytes
 
 
 class Pager:
@@ -95,8 +101,10 @@ class Pager:
     # ------------------------------------------------------------------
 
     def _build_header_page(self) -> bytes:
-        """Pack the magic, page size, and page count into a full page."""
-        header = struct.pack(HEADER_FORMAT, MAGIC, PAGE_SIZE, self._page_count)
+        """Pack magic, page size, page count, and format version into a page."""
+        header = struct.pack(
+            HEADER_FORMAT, MAGIC, PAGE_SIZE, self._page_count, FORMAT_VERSION
+        )
         # Pad with zeros so the result is exactly PAGE_SIZE bytes.
         return header + b"\x00" * (PAGE_SIZE - HEADER_SIZE)
 
@@ -112,7 +120,9 @@ class Pager:
         if len(raw) < HEADER_SIZE:
             raise ValueError(f"File '{self.path}' is too short to be a valid database")
 
-        magic, page_size, page_count = struct.unpack_from(HEADER_FORMAT, raw)
+        magic, page_size, page_count, format_version = struct.unpack_from(
+            HEADER_FORMAT, raw
+        )
 
         if magic != MAGIC:
             raise ValueError(
@@ -122,6 +132,11 @@ class Pager:
             raise ValueError(
                 f"Unexpected page size in '{self.path}': "
                 f"expected {PAGE_SIZE}, got {page_size}"
+            )
+        if format_version != FORMAT_VERSION:
+            raise ValueError(
+                f"unsupported file format version: "
+                f"got {format_version}, expected {FORMAT_VERSION}"
             )
 
         self._page_count = page_count
@@ -176,10 +191,14 @@ class Pager:
         for page_num, data in pages:
             # A recovered header may raise the official page_count.
             if page_num == 0 and len(data) >= HEADER_SIZE:
-                magic, page_size, page_count = struct.unpack_from(
+                magic, page_size, page_count, format_version = struct.unpack_from(
                     HEADER_FORMAT, data
                 )
-                if magic == MAGIC and page_size == PAGE_SIZE:
+                if (
+                    magic == MAGIC
+                    and page_size == PAGE_SIZE
+                    and format_version == FORMAT_VERSION
+                ):
                     self._page_count = max(self._page_count, page_count)
 
             # Allow redo of pages that did not exist in the main file yet.
@@ -192,7 +211,7 @@ class Pager:
         self._wal.checkpoint()
         # Header in cache/file may have been updated by redo; reload count.
         if 0 in self._cache:
-            _m, _ps, page_count = struct.unpack_from(
+            _m, _ps, page_count, _ver = struct.unpack_from(
                 HEADER_FORMAT, self._cache[0]
             )
             self._page_count = page_count

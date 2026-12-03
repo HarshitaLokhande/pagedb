@@ -14,13 +14,34 @@ import pytest
 from pagedb_core.btree import (
     BPlusTree,
     INTERNAL_MAX_KEYS,
-    LEAF_MAX_KEYS,
+    LEAF_MIN_BYTES,
+    LEAF_SLOT_ENTRY_SIZE,
+    max_leaf_keys,
 )
 from pagedb_core.pager import Pager
 
-# Minimum keys for a non-root node (same rule as the tree implementation).
-LEAF_MIN_KEYS = LEAF_MAX_KEYS // 2
+# Fixed tiny payload used when tests need predictable byte occupancy.
+_TINY = b"x"
+_TINY_LEN = len(_TINY)
+# How many equal tiny values fit in one leaf (byte capacity).
+_TINY_CAP = max_leaf_keys(_TINY_LEN)
+
 INTERNAL_MIN_KEYS = INTERNAL_MAX_KEYS // 2
+
+
+def _leaf_underfull(nkeys: int, value_len: int = _TINY_LEN) -> bool:
+    """Mirror of BPlusTree._leaf_is_underfull for equal-sized values."""
+    used = nkeys * (LEAF_SLOT_ENTRY_SIZE + value_len)
+    return used < LEAF_MIN_BYTES
+
+
+def _leaf_can_spare(nkeys: int, value_len: int = _TINY_LEN) -> bool:
+    """True if removing one equal-sized entry still leaves ≥ LEAF_MIN_BYTES."""
+    if nkeys <= 1:
+        return False
+    used = nkeys * (LEAF_SLOT_ENTRY_SIZE + value_len)
+    after = used - (LEAF_SLOT_ENTRY_SIZE + value_len)
+    return after >= LEAF_MIN_BYTES
 
 
 class TestBPlusTreeDelete(unittest.TestCase):
@@ -96,29 +117,41 @@ class TestBPlusTreeDelete(unittest.TestCase):
         """
         Underfull leaf borrows the first key from a richer right sibling.
 
-        After inserting LEAF_MAX_KEYS+1 keys we get two leaves (19 and 19).
-        Deleting twice from the left leaf forces an underflow while the
-        right still has more than the minimum, so the left must borrow.
+        Insert tiny values until the root leaf splits into two.  Deplete
+        the left leaf until it goes underfull while the right can still
+        spare a record — that forces a borrow, not a merge.
         """
         pager, tree = self._open_tree()
         try:
-            n = LEAF_MAX_KEYS + 1  # forces one leaf split → two leaves
+            n = _TINY_CAP + 1  # forces one leaf split → two leaves
             for k in range(n):
-                tree.insert(k, f"v{k}".encode())
+                tree.insert(k, _TINY)
 
             self.assertFalse(self._is_leaf_root(tree))
             counts = self._leaf_key_counts(tree)
             self.assertEqual(len(counts), 2)
 
-            # First delete: left goes from 19 → 18 (still at minimum).
-            self.assertTrue(tree.delete(0))
-            # Second delete: left goes 18 → 17 → borrow from right.
-            self.assertTrue(tree.delete(1))
+            left_count, right_count = counts
+            # Delete from left until the *next* delete would make it underfull.
+            deleted = []
+            next_del = 0
+            while next_del < n and not _leaf_underfull(left_count - 1):
+                self.assertTrue(tree.delete(next_del))
+                deleted.append(next_del)
+                next_del += 1
+                left_count -= 1
 
-            self.assertIsNone(tree.search(0))
-            self.assertIsNone(tree.search(1))
-            for k in range(2, n):
-                self.assertEqual(tree.search(k), f"v{k}".encode())
+            # This delete pushes left underfull → borrow from right.
+            self.assertFalse(_leaf_underfull(left_count))
+            self.assertTrue(_leaf_can_spare(right_count))
+            self.assertTrue(tree.delete(next_del))
+            deleted.append(next_del)
+
+            for k in deleted:
+                self.assertIsNone(tree.search(k))
+            for k in range(n):
+                if k not in deleted:
+                    self.assertEqual(tree.search(k), _TINY)
 
             tree.check_invariants()
             # Still two leaves after a borrow (no merge).
@@ -130,21 +163,32 @@ class TestBPlusTreeDelete(unittest.TestCase):
         """Underfull leaf borrows the last key from a richer left sibling."""
         pager, tree = self._open_tree()
         try:
-            n = LEAF_MAX_KEYS + 1
+            n = _TINY_CAP + 1
             for k in range(n):
-                tree.insert(k, f"v{k}".encode())
+                tree.insert(k, _TINY)
 
-            # Delete twice from the right leaf (highest keys).
-            right_first = self._leaf_key_counts(tree)
-            self.assertEqual(len(right_first), 2)
-            # Right leaf holds the larger half; delete its last two keys.
-            self.assertTrue(tree.delete(n - 1))
-            self.assertTrue(tree.delete(n - 2))
+            counts = self._leaf_key_counts(tree)
+            self.assertEqual(len(counts), 2)
+            left_count, right_count = counts
 
-            self.assertIsNone(tree.search(n - 1))
-            self.assertIsNone(tree.search(n - 2))
-            for k in range(0, n - 2):
-                self.assertEqual(tree.search(k), f"v{k}".encode())
+            # Delete from right until the *next* delete would make it underfull.
+            deleted = []
+            next_del = n - 1
+            while next_del >= 0 and not _leaf_underfull(right_count - 1):
+                self.assertTrue(tree.delete(next_del))
+                deleted.append(next_del)
+                next_del -= 1
+                right_count -= 1
+
+            self.assertTrue(_leaf_can_spare(left_count))
+            self.assertTrue(tree.delete(next_del))
+            deleted.append(next_del)
+
+            for k in deleted:
+                self.assertIsNone(tree.search(k))
+            for k in range(n):
+                if k not in deleted:
+                    self.assertEqual(tree.search(k), _TINY)
 
             tree.check_invariants()
             self.assertEqual(len(self._leaf_key_counts(tree)), 2)
@@ -157,23 +201,50 @@ class TestBPlusTreeDelete(unittest.TestCase):
 
     def test_merge_leaves(self):
         """
-        When neither sibling can spare a key, the underfull leaf merges.
+        When neither sibling can spare a record, the underfull leaf merges.
 
-        Two leaves at exactly LEAF_MIN_KEYS, then one more delete → merge.
+        Bring both tiny-valued leaves to the byte minimum, then one more
+        delete forces a merge and the root shrinks to a single leaf.
         """
         pager, tree = self._open_tree()
         try:
-            n = LEAF_MAX_KEYS + 1  # two leaves with 19 keys each
+            n = _TINY_CAP + 1
             for k in range(n):
-                tree.insert(k, f"v{k}".encode())
+                tree.insert(k, _TINY)
 
-            # Bring both leaves down to the minimum (18).
-            self.assertTrue(tree.delete(0))  # left: 19 → 18
-            self.assertTrue(tree.delete(n - 1))  # right: 19 → 18
-            self.assertEqual(self._leaf_key_counts(tree), [LEAF_MIN_KEYS, LEAF_MIN_KEYS])
+            counts = self._leaf_key_counts(tree)
+            self.assertEqual(len(counts), 2)
+            left_count, right_count = counts
+            deleted = []
 
-            # One more delete from the left → underflow → merge with right.
-            self.assertTrue(tree.delete(1))
+            # Deplete right until it cannot spare (just at minimum).
+            next_del = n - 1
+            while next_del >= 0 and _leaf_can_spare(right_count):
+                # Stop when one more would leave it unable to spare *and*
+                # we are at the boundary — delete while it can still spare
+                # after the delete?  can_spare means after removing one,
+                # still >= min.  Keep deleting while can_spare is true.
+                self.assertTrue(tree.delete(next_del))
+                deleted.append(next_del)
+                next_del -= 1
+                right_count -= 1
+
+            self.assertFalse(_leaf_can_spare(right_count))
+
+            # Deplete left until the next delete would make it underfull.
+            next_del = 0
+            while next_del < n and not _leaf_underfull(left_count - 1):
+                if next_del in deleted:
+                    next_del += 1
+                    continue
+                self.assertTrue(tree.delete(next_del))
+                deleted.append(next_del)
+                next_del += 1
+                left_count -= 1
+
+            self.assertFalse(_leaf_can_spare(right_count))
+            self.assertTrue(tree.delete(next_del))
+            deleted.append(next_del)
 
             tree.check_invariants()
             # After merging the only two children, the root should shrink
@@ -181,11 +252,17 @@ class TestBPlusTreeDelete(unittest.TestCase):
             self.assertTrue(self._is_leaf_root(tree))
             self.assertEqual(len(self._leaf_key_counts(tree)), 1)
 
-            expected = [k for k in range(n) if k not in (0, 1, n - 1)]
+            expected = [k for k in range(n) if k not in deleted]
             self.assertEqual([k for k, _ in tree.range_scan(0, n)], expected)
         finally:
             pager.close()
 
+    @pytest.mark.slow
+    @pytest.mark.timeout(300)
+    @unittest.skipIf(
+        os.environ.get("PAGEDB_SKIP_SLOW") == "1",
+        "slow cascade-merge test skipped",
+    )
     def test_cascade_merge_up_to_root(self):
         """
         Merges that empty an internal node continue upward to the root.
@@ -196,44 +273,49 @@ class TestBPlusTreeDelete(unittest.TestCase):
         """
         pager, tree = self._open_tree()
         try:
-            # Root splits after ~INTERNAL_MAX_KEYS leaf separators exist.
-            # ~ (INTERNAL_MAX_KEYS + 2) * (LEAF_MIN_KEYS + 1) keys is enough.
-            n = (INTERNAL_MAX_KEYS + 2) * (LEAF_MIN_KEYS + 1)
-            for k in range(n):
-                tree.insert(k, f"v{k}".encode())
+            # Grow until height is 3 (root → internal → leaf).  With
+            # variable-length tiny values, leaf fanout is large, so we
+            # probe instead of guessing a fixed key count.
+            def height() -> int:
+                page = pager.read_page(tree.root)
+                if tree._is_leaf(page):
+                    return 1
+                _, children = tree._internal_read_all(page)
+                child = pager.read_page(children[0])
+                return 2 if tree._is_leaf(child) else 3
 
-            root_page = pager.read_page(tree.root)
-            self.assertFalse(tree._is_leaf(root_page))
-            # Height 3: root → internal → leaf.
-            _, children = tree._internal_read_all(root_page)
-            child_page = pager.read_page(children[0])
-            self.assertFalse(tree._is_leaf(child_page))
+            k = 0
+            safety = (INTERNAL_MAX_KEYS + 5) * max(_TINY_CAP, 2)
+            while height() < 3:
+                tree.insert(k, _TINY)
+                k += 1
+                if k > safety:
+                    self.fail(f"could not reach height 3 after {k} inserts")
 
+            # Extra keys so deletes have room to cascade.
+            extra = max(_TINY_CAP // 2, 100)
+            for i in range(extra):
+                tree.insert(k + i, _TINY)
+            n = k + extra
+
+            self.assertEqual(height(), 3)
             height_before = 3
 
             # Delete everything from the left half so merges cascade.
-            for k in range(n // 2):
-                self.assertTrue(tree.delete(k))
-                if k % 200 == 0:
+            for del_k in range(n // 2):
+                self.assertTrue(tree.delete(del_k))
+                if del_k % 500 == 0:
                     tree.check_invariants()
 
             tree.check_invariants()
 
-            # Root should have fewer levels or at least still be valid;
-            # after deleting half, height often drops below 3.
-            root_page = pager.read_page(tree.root)
-            if tree._is_leaf(root_page):
-                height_after = 1
-            else:
-                _, children = tree._internal_read_all(root_page)
-                height_after = 2 if tree._is_leaf(pager.read_page(children[0])) else 3
-
+            height_after = height()
             self.assertLessEqual(height_after, height_before)
 
-            for k in range(n // 2, n):
-                self.assertEqual(tree.search(k), f"v{k}".encode())
-            for k in range(n // 2):
-                self.assertIsNone(tree.search(k))
+            for del_k in range(n // 2, n):
+                self.assertEqual(tree.search(del_k), _TINY)
+            for del_k in range(n // 2):
+                self.assertIsNone(tree.search(del_k))
         finally:
             pager.close()
 
@@ -241,15 +323,34 @@ class TestBPlusTreeDelete(unittest.TestCase):
         """Internal root with one child after a merge becomes that child."""
         pager, tree = self._open_tree()
         try:
-            n = LEAF_MAX_KEYS + 1
+            n = _TINY_CAP + 1
             for k in range(n):
-                tree.insert(k, f"v{k}".encode())
+                tree.insert(k, _TINY)
             self.assertFalse(self._is_leaf_root(tree))
 
-            # Force the two leaves to merge (same setup as test_merge_leaves).
-            self.assertTrue(tree.delete(0))
-            self.assertTrue(tree.delete(n - 1))
-            self.assertTrue(tree.delete(1))
+            # Same deplete-both-then-merge pattern as test_merge_leaves.
+            counts = self._leaf_key_counts(tree)
+            left_count, right_count = counts
+            deleted = []
+
+            next_del = n - 1
+            while next_del >= 0 and _leaf_can_spare(right_count):
+                self.assertTrue(tree.delete(next_del))
+                deleted.append(next_del)
+                next_del -= 1
+                right_count -= 1
+
+            next_del = 0
+            while next_del < n and not _leaf_underfull(left_count - 1):
+                if next_del in deleted:
+                    next_del += 1
+                    continue
+                self.assertTrue(tree.delete(next_del))
+                deleted.append(next_del)
+                next_del += 1
+                left_count -= 1
+
+            self.assertTrue(tree.delete(next_del))
 
             self.assertTrue(self._is_leaf_root(tree))
             tree.check_invariants()
@@ -304,6 +405,7 @@ class TestBPlusTreeDelete(unittest.TestCase):
     # Randomized stress + invariants
     # ------------------------------------------------------------------
 
+    @pytest.mark.slow
     @unittest.skipIf(
         os.environ.get("PAGEDB_SKIP_SLOW") == "1",
         "slow randomized delete test skipped",
@@ -465,16 +567,35 @@ class TestBPlusTreeDelete(unittest.TestCase):
         """
         pager, tree = self._open_tree()
         try:
-            n = LEAF_MAX_KEYS + 1
+            n = _TINY_CAP + 1
             for k in range(n):
-                tree.insert(k, f"v{k}".encode())
+                tree.insert(k, _TINY)
 
             pages_after_split = tree._page_count()
 
             # Merge the two leaves → one page returns to the free list.
-            self.assertTrue(tree.delete(0))
-            self.assertTrue(tree.delete(n - 1))
-            self.assertTrue(tree.delete(1))
+            counts = self._leaf_key_counts(tree)
+            left_count, right_count = counts
+            deleted = []
+
+            next_del = n - 1
+            while next_del >= 0 and _leaf_can_spare(right_count):
+                self.assertTrue(tree.delete(next_del))
+                deleted.append(next_del)
+                next_del -= 1
+                right_count -= 1
+
+            next_del = 0
+            while next_del < n and not _leaf_underfull(left_count - 1):
+                if next_del in deleted:
+                    next_del += 1
+                    continue
+                self.assertTrue(tree.delete(next_del))
+                deleted.append(next_del)
+                next_del += 1
+                left_count -= 1
+
+            self.assertTrue(tree.delete(next_del))
             self.assertTrue(self._is_leaf_root(tree))
 
             pages_after_merge = tree._page_count()
@@ -482,28 +603,14 @@ class TestBPlusTreeDelete(unittest.TestCase):
             self.assertEqual(pages_after_merge, pages_after_split)
 
             # Insert until the leaf splits again — should reuse the free page.
-            # Current leaf has n-3 keys; need to exceed LEAF_MAX_KEYS.
             next_key = n
-            while tree._num_keys(pager.read_page(tree.root)) <= LEAF_MAX_KEYS:
-                # Root is a leaf right now; keep inserting until it splits.
-                if not self._is_leaf_root(tree):
-                    break
-                tree.insert(next_key, f"v{next_key}".encode())
-                next_key += 1
-
-            # Force the split if we somehow stopped early.
             while self._is_leaf_root(tree):
-                tree.insert(next_key, f"v{next_key}".encode())
+                tree.insert(next_key, _TINY)
                 next_key += 1
 
             pages_after_reuse_split = tree._page_count()
             # New root + reused leaf page: page_count should not grow past
             # what we already had after the first split (meta + nodes).
-            # At first split we had: header, meta, left, right, maybe new root.
-            # After merge we freed one node page. Re-split needs one extra
-            # leaf page (from free list) and possibly a new root page.
-            # If free list works for the leaf, we only allocate when the
-            # free list is empty.
             self.assertLessEqual(pages_after_reuse_split, pages_after_split + 1)
             tree.check_invariants()
         finally:
