@@ -321,6 +321,54 @@ class TestDeleteUpdate(unittest.TestCase):
         finally:
             db.close()
 
+    def test_rollback_after_delete_merge_restores_all_rows(self):
+        """
+        Insert 2,000 rows, BEGIN, DELETE a wide range so B+ tree nodes
+        merge (and pages are freed), then ROLLBACK.
+
+        Every original row must come back with correct values,
+        check_invariants must pass, and the same must hold after reopen.
+        """
+        n_rows = 2_000
+        expected = [(i, f"row-{i}") for i in range(1, n_rows + 1)]
+
+        db = Database(self.path)
+        try:
+            db.execute("CREATE TABLE items (id INT, name TEXT)")
+            # Batch the setup inserts so the interesting part is merge+rollback.
+            db.execute("BEGIN")
+            for i, name in expected:
+                db.execute(f"INSERT INTO items VALUES ({i}, '{name}')")
+            db.execute("COMMIT")
+
+            db.execute("BEGIN")
+            result = db.execute(
+                "DELETE FROM items WHERE id >= 100 AND id <= 1900"
+            )
+            self.assertEqual(result["rowcount"], 1801)
+            # Mid-transaction: only the edges remain.
+            mid_rows = db.execute("SELECT * FROM items")["rows"]
+            self.assertEqual(
+                mid_rows,
+                [(i, f"row-{i}") for i in range(1, 100)]
+                + [(i, f"row-{i}") for i in range(1901, n_rows + 1)],
+            )
+            db.execute("ROLLBACK")
+
+            rows = db.execute("SELECT * FROM items")["rows"]
+            self.assertEqual(rows, expected)
+            db.trees["items"].check_invariants()
+        finally:
+            db.close()
+
+        db2 = Database(self.path)
+        try:
+            rows = db2.execute("SELECT * FROM items")["rows"]
+            self.assertEqual(rows, expected)
+            db2.trees["items"].check_invariants()
+        finally:
+            db2.close()
+
     def test_rollback_restores_updated_rows(self):
         db = Database(self.path)
         try:
