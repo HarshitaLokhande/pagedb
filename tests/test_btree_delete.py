@@ -9,6 +9,8 @@ import random
 import tempfile
 import unittest
 
+import pytest
+
 from pagedb_core.btree import (
     BPlusTree,
     INTERNAL_MAX_KEYS,
@@ -410,6 +412,7 @@ class TestBPlusTreeDelete(unittest.TestCase):
         finally:
             pager.close()
 
+    @pytest.mark.slow
     @unittest.skipIf(
         os.environ.get("PAGEDB_SKIP_SLOW") == "1",
         "slow randomized mixed-ops test skipped",
