@@ -18,7 +18,7 @@ from pagedb_core.btree import BPlusTree
 from pagedb_core.errors import DuplicateTableError, SQLSyntaxError
 from pagedb_core.executor import TableInfo, execute_statement
 from pagedb_core.pager import PAGE_SIZE, Pager
-from pagedb_core.parser import CreateTable, parse
+from pagedb_core.parser import CreateTable, Insert, parse
 from pagedb_core.tokenizer import tokenize
 
 # Catalog lives on a fixed page so we can find schemas after reopen.
@@ -53,16 +53,25 @@ class Database:
     # ------------------------------------------------------------------
 
     def execute(self, sql: str) -> Any:
-        """Tokenize, parse, and run one SQL statement.  Return a result dict."""
+        """
+        Tokenize, parse, and run one SQL statement.  Return a result dict.
+
+        INSERT and CREATE TABLE are one WAL transaction: after the statement
+        finishes, we write a commit marker so recovery can redo those pages.
+        """
         tokens = tokenize(sql)
         stmt = parse(tokens)
-        return execute_statement(
+        result = execute_statement(
             stmt,
             self.tables,
             self.trees,
             create_table_cb=self._create_table,
             sync_root_cb=self._sync_root,
         )
+        # SELECT (and anything read-only) does not need a commit marker.
+        if isinstance(stmt, (CreateTable, Insert)):
+            self.pager.commit()
+        return result
 
     def close(self) -> None:
         """Flush and close the underlying file."""
