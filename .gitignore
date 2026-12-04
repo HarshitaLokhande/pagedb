@@ -5,6 +5,8 @@ __pycache__/
 *-wal
 .pytest_cache/
 
-# Benchmark working database (results.md is kept)
+# Benchmark working databases (results.md is kept)
 benchmarks/bench.db
 benchmarks/bench.db-wal
+benchmarks/bench_density.db
+benchmarks/bench_density.db-wal

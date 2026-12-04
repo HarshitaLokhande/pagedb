@@ -176,7 +176,10 @@ class TestDatabase(unittest.TestCase):
         db = Database(self.path)
         try:
             db.execute("CREATE TABLE users (id INT, name TEXT)")
-            long_name = "x" * 200
+            # Packed row budget is MAX_VALUE_SIZE (1000); overhead is tag+len.
+            from pagedb_core.rowcodec import MAX_TEXT_BYTES
+
+            long_name = "x" * (MAX_TEXT_BYTES + 1)
             with self.assertRaises(ValueTooLongError):
                 db.execute(f"INSERT INTO users VALUES (1, '{long_name}')")
         finally:

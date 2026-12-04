@@ -348,8 +348,9 @@ class TestVariableRecords(unittest.TestCase):
     def test_randomized_dict_compare_fixed_seeds(self):
         """
         15,000 insert/update/delete/search ops vs a dict; values have random
-        lengths 0..100 bytes (longer and shorter updates).  check_invariants
-        every 100 ops; range_scan verified at the end.  Three fixed seeds.
+        lengths 0..MAX_VALUE_SIZE bytes (longer and shorter updates).
+        check_invariants every 100 ops; range_scan verified at the end.
+        Three fixed seeds.
         """
         for seed in (7, 42, 2026):
             with self.subTest(seed=seed):

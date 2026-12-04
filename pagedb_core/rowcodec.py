@@ -3,7 +3,7 @@ rowcodec.py — pack / unpack the non-key columns into B+ tree value bytes.
 
 The primary key (first INT column) is stored as the B+ tree *key*.
 Everything else is packed into the *value*, which may be at most
-MAX_VALUE_SIZE (100) bytes.
+MAX_VALUE_SIZE (1000) bytes.
 """
 
 import struct
@@ -15,6 +15,13 @@ from pagedb_core.errors import ValueTooLongError
 # One-byte type tags inside the value blob.
 _TAG_INT = 1
 _TAG_TEXT = 2
+
+# TEXT fields: tag (1) + uint16 length (2) + UTF-8 bytes.
+# Cap a single TEXT so tag+length+data still fits in MAX_VALUE_SIZE.
+_TEXT_LENGTH_FORMAT = "<H"  # unsigned 16-bit little-endian
+_TEXT_LENGTH_SIZE = struct.calcsize(_TEXT_LENGTH_FORMAT)  # 2
+_TEXT_OVERHEAD = 1 + _TEXT_LENGTH_SIZE  # tag + length
+MAX_TEXT_BYTES = MAX_VALUE_SIZE - _TEXT_OVERHEAD  # 997
 
 
 def encode_row(
@@ -37,12 +44,13 @@ def encode_row(
             if not isinstance(value, str):
                 raise TypeError(f"Expected TEXT, got {value!r}")
             data = value.encode("utf-8")
-            if len(data) > 255:
+            if len(data) > MAX_TEXT_BYTES:
                 raise ValueTooLongError(
-                    f"TEXT value is {len(data)} bytes; max single field is 255"
+                    f"TEXT value is {len(data)} bytes; "
+                    f"max single field is {MAX_TEXT_BYTES}"
                 )
             out.append(_TAG_TEXT)
-            out.append(len(data))
+            out.extend(struct.pack(_TEXT_LENGTH_FORMAT, len(data)))
             out.extend(data)
         else:
             raise ValueError(f"Unknown column type {col_type!r}")
@@ -75,8 +83,8 @@ def decode_row(col_types: list[str], data: bytes) -> list[Union[int, str]]:
         elif col_type == "TEXT":
             if tag != _TAG_TEXT:
                 raise ValueError("Corrupt row: expected TEXT tag")
-            length = data[i]
-            i += 1
+            (length,) = struct.unpack_from(_TEXT_LENGTH_FORMAT, data, i)
+            i += _TEXT_LENGTH_SIZE
             text = data[i : i + length].decode("utf-8")
             i += length
             values.append(text)

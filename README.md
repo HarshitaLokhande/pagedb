@@ -130,14 +130,27 @@ Primary-key lookups use the B+ tree (`O(log n)` pages). Filtering on a
 non-key column must scan every leaf, which is why it is hundreds of times
 slower.
 
+### Variable-length leaf density (20,000 rows)
+
+| Workload                  | Leaf pages | Avg keys/leaf | PK lookups  |
+|---------------------------|------------|---------------|-------------|
+| tiny (~10 bytes)          | 215        | 93.0          | 4,314/sec   |
+| mixed (10..500 bytes)     | 2306       | 8.7           | 6,519/sec   |
+| old fixed-slot (≈37/leaf) | ~541       | ~37           | (reference) |
+
+Tiny values pack ~2.5× denser than the old fixed 100-byte slots (~37
+keys/leaf). Mixed sizes use more pages when payloads grow past the old
+100-byte cap; short rows still avoid paying for a full 100-byte pad.
+
 ## Limitations and tradeoffs
 
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
-- **Variable-length values, 100-byte cap** — leaf pages pack records with a slot
-  directory (key + offset + length) and payloads growing from the end of the
-  page. Values may be any length up to `MAX_VALUE_SIZE` (100 bytes); tiny values
-  pack more tightly than the old fixed-slot layout. Leaves split/merge by
-  *bytes used*, not by key count.
+- **Variable-length values, 1,000-byte cap** — leaf pages pack records with a
+  slot directory (key + offset + length) and payloads growing from the end of
+  the page. Values may be any length up to `MAX_VALUE_SIZE` (1,000 bytes);
+  tiny values pack more tightly than the old fixed-slot layout. Leaves
+  split/merge by *bytes used*, not by key count. A single TEXT field is
+  capped so tag + length + data still fit in that budget.
 - **No updating the primary key** — `UPDATE ... SET id = ...` is rejected; change
   non-key columns only. To “move” a key, delete the old row and insert a new one.
 - **No old-file compatibility** — the file header carries a format version.

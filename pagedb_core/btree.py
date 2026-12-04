@@ -32,8 +32,9 @@ from pagedb_core.pager import PAGE_SIZE, Pager
 # Metadata always lives on page 1 so we can find the root after a reopen.
 META_PAGE = 1
 
-# Values may be at most this many bytes (raised in a later step).
-MAX_VALUE_SIZE = 100
+# Values may be at most this many bytes.
+# Raised from 100 → 1000 once leaves packed variable-length records.
+MAX_VALUE_SIZE = 1000
 
 # Node header flags / sizes.
 #   byte 0      : node type  (1 = leaf, 0 = internal)
@@ -67,7 +68,16 @@ LEAF_SLOT_ENTRY_SIZE = struct.calcsize(LEAF_SLOT_FORMAT)  # 12
 LEAF_USABLE = PAGE_SIZE - LEAF_HEADER_SIZE  # 4087
 
 # Largest single record costs this many bytes (slot entry + max value).
-LEAF_MAX_ENTRY_BYTES = LEAF_SLOT_ENTRY_SIZE + MAX_VALUE_SIZE  # 112
+LEAF_MAX_ENTRY_BYTES = LEAF_SLOT_ENTRY_SIZE + MAX_VALUE_SIZE  # 1012
+
+# A single record must always fit in one leaf page.  If MAX_VALUE_SIZE were
+# raised past this, inserts could never succeed — fail fast at import time.
+if LEAF_MAX_ENTRY_BYTES > LEAF_USABLE:
+    raise ValueError(
+        f"MAX_VALUE_SIZE={MAX_VALUE_SIZE} is too large for a "
+        f"{PAGE_SIZE}-byte page (need {LEAF_MAX_ENTRY_BYTES} bytes, "
+        f"only {LEAF_USABLE} usable)"
+    )
 
 # Absolute max keys if every value is empty (directory-only limit).
 LEAF_MAX_KEYS = LEAF_USABLE // LEAF_SLOT_ENTRY_SIZE  # 340
@@ -76,6 +86,12 @@ LEAF_MAX_KEYS = LEAF_USABLE // LEAF_SLOT_ENTRY_SIZE  # 340
 # Ideal is half the usable space; we subtract one max-sized entry of slack
 # so a barely-overfull page can split ~50/50 without failing invariants
 # (variable sizes + integer division make a strict half awkward).
+#
+# With MAX_VALUE_SIZE=1000 this is ~1031 bytes — low enough that a leaf
+# holding only 2 max-sized records (~2024 B) is healthy, while a single
+# max-sized record (~1012 B) is underfull and must borrow/merge.  Tiny-value
+# trees may need many steals to refill; borrow helpers batch those steals
+# into one write so deletes stay practical.
 LEAF_MIN_BYTES = LEAF_USABLE // 2 - LEAF_MAX_ENTRY_BYTES
 
 
@@ -608,6 +624,15 @@ class BPlusTree:
             raise ValueError(
                 f"Value too large: {len(value)} bytes (max {MAX_VALUE_SIZE})"
             )
+        # Even within MAX_VALUE_SIZE, refuse a record that cannot fit alone
+        # in a leaf (slot directory entry + payload must share one page).
+        needed = LEAF_SLOT_ENTRY_SIZE + len(value)
+        if needed > LEAF_USABLE:
+            raise ValueError(
+                f"Record too large to fit in a page: {needed} bytes needed "
+                f"(slot {LEAF_SLOT_ENTRY_SIZE} + value {len(value)}), "
+                f"only {LEAF_USABLE} usable"
+            )
         value = bytes(value)
 
         # Special case: root is a leaf (tree has only one node so far).
@@ -873,65 +898,24 @@ class BPlusTree:
         parent_keys, parent_children = self._internal_read_all(parent_page)
 
         # --- try borrow from left sibling (may need several entries) ---
-        # One steal may not restore LEAF_MIN_BYTES when values vary in size.
+        # Steal enough bytes in one batch, then write once.  One tiny steal
+        # often cannot restore LEAF_MIN_BYTES when values vary in size.
         if child_index > 0:
             left_num = parent_children[child_index - 1]
-            while True:
-                left_page = self.pager.read_page(left_num)
-                left_keys, left_values, left_next = self._leaf_read_all(left_page)
-                if not self._leaf_can_spare(
-                    left_keys, left_values, len(left_keys) - 1
-                ):
-                    break
-                parent_page = self.pager.read_page(parent_num)
-                parent_keys, parent_children = self._internal_read_all(parent_page)
-                self._borrow_leaf_from_left(
-                    leaf_num,
-                    left_num,
-                    left_keys,
-                    left_values,
-                    left_next,
-                    parent_num,
-                    parent_keys,
-                    parent_children,
-                    child_index,
-                )
-                leaf_keys, leaf_values, _ = self._leaf_read_all(
-                    self.pager.read_page(leaf_num)
-                )
-                if not self._leaf_is_underfull(leaf_keys, leaf_values):
-                    return
+            if self._borrow_leaf_batch_from_left(
+                leaf_num, left_num, parent_num, child_index
+            ):
+                return
 
         # --- try borrow from right sibling (may need several entries) ---
         parent_page = self.pager.read_page(parent_num)
         parent_keys, parent_children = self._internal_read_all(parent_page)
         if child_index < len(parent_children) - 1:
             right_num = parent_children[child_index + 1]
-            while True:
-                right_page = self.pager.read_page(right_num)
-                right_keys, right_values, right_next = self._leaf_read_all(
-                    right_page
-                )
-                if not self._leaf_can_spare(right_keys, right_values, 0):
-                    break
-                parent_page = self.pager.read_page(parent_num)
-                parent_keys, parent_children = self._internal_read_all(parent_page)
-                self._borrow_leaf_from_right(
-                    leaf_num,
-                    right_num,
-                    right_keys,
-                    right_values,
-                    right_next,
-                    parent_num,
-                    parent_keys,
-                    parent_children,
-                    child_index,
-                )
-                leaf_keys, leaf_values, _ = self._leaf_read_all(
-                    self.pager.read_page(leaf_num)
-                )
-                if not self._leaf_is_underfull(leaf_keys, leaf_values):
-                    return
+            if self._borrow_leaf_batch_from_right(
+                leaf_num, right_num, parent_num, child_index
+            ):
+                return
 
         # Reload parent before merge (borrows only change separators).
         parent_page = self.pager.read_page(parent_num)
@@ -966,59 +950,87 @@ class BPlusTree:
                 path=path,
             )
 
-    def _borrow_leaf_from_left(
+    def _borrow_leaf_batch_from_left(
         self,
         leaf_num: int,
         left_num: int,
-        left_keys: list[int],
-        left_values: list[bytes],
-        left_next: int,
         parent_num: int,
-        parent_keys: list[int],
-        parent_children: list[int],
         child_index: int,
-    ) -> None:
-        """Move the left sibling's last key into the front of this leaf."""
+    ) -> bool:
+        """
+        Steal one or more entries from the left sibling until this leaf
+        reaches LEAF_MIN_BYTES (or the sibling cannot spare more).
+
+        Returns True if the leaf is healthy afterward.
+        """
+        left_page = self.pager.read_page(left_num)
+        left_keys, left_values, left_next = self._leaf_read_all(left_page)
         page = self.pager.read_page(leaf_num)
         keys, values, next_leaf = self._leaf_read_all(page)
 
-        # Steal one entry from the end of the left leaf.
-        stolen_key = left_keys.pop()
-        stolen_val = left_values.pop()
-        keys.insert(0, stolen_key)
-        values.insert(0, stolen_val)
+        stolen = 0
+        while self._leaf_is_underfull(keys, values):
+            if not self._leaf_can_spare(
+                left_keys, left_values, len(left_keys) - 1
+            ):
+                break
+            # Steal from the end of the left leaf → front of this leaf.
+            stolen_key = left_keys.pop()
+            stolen_val = left_values.pop()
+            keys.insert(0, stolen_key)
+            values.insert(0, stolen_val)
+            stolen += 1
+
+        if stolen == 0:
+            return False
 
         self._leaf_write(left_num, left_keys, left_values, left_next)
         self._leaf_write(leaf_num, keys, values, next_leaf)
 
-        # Parent separator between left and this leaf = new first key here.
+        parent_page = self.pager.read_page(parent_num)
+        parent_keys, parent_children = self._internal_read_all(parent_page)
+        # Separator between left and this leaf = new first key here.
         parent_keys[child_index - 1] = keys[0]
         self._internal_write(parent_num, parent_keys, parent_children)
 
-    def _borrow_leaf_from_right(
+        return not self._leaf_is_underfull(keys, values)
+
+    def _borrow_leaf_batch_from_right(
         self,
         leaf_num: int,
         right_num: int,
-        right_keys: list[int],
-        right_values: list[bytes],
-        right_next: int,
         parent_num: int,
-        parent_keys: list[int],
-        parent_children: list[int],
         child_index: int,
-    ) -> None:
-        """Move the right sibling's first key onto the end of this leaf."""
+    ) -> bool:
+        """
+        Steal one or more entries from the right sibling until this leaf
+        reaches LEAF_MIN_BYTES (or the sibling cannot spare more).
+
+        Returns True if the leaf is healthy afterward.
+        """
+        right_page = self.pager.read_page(right_num)
+        right_keys, right_values, right_next = self._leaf_read_all(right_page)
         page = self.pager.read_page(leaf_num)
         keys, values, next_leaf = self._leaf_read_all(page)
 
-        stolen_key = right_keys.pop(0)
-        stolen_val = right_values.pop(0)
-        keys.append(stolen_key)
-        values.append(stolen_val)
+        stolen = 0
+        while self._leaf_is_underfull(keys, values):
+            if not self._leaf_can_spare(right_keys, right_values, 0):
+                break
+            stolen_key = right_keys.pop(0)
+            stolen_val = right_values.pop(0)
+            keys.append(stolen_key)
+            values.append(stolen_val)
+            stolen += 1
+
+        if stolen == 0:
+            return False
 
         self._leaf_write(leaf_num, keys, values, next_leaf)
         self._leaf_write(right_num, right_keys, right_values, right_next)
 
+        parent_page = self.pager.read_page(parent_num)
+        parent_keys, parent_children = self._internal_read_all(parent_page)
         # Separator between this leaf and the right sibling = new right min.
         parent_keys[child_index] = right_keys[0]
         # If we deleted this leaf's old minimum before borrowing, refresh
@@ -1026,6 +1038,8 @@ class BPlusTree:
         if child_index > 0:
             parent_keys[child_index - 1] = keys[0]
         self._internal_write(parent_num, parent_keys, parent_children)
+
+        return not self._leaf_is_underfull(keys, values)
 
     def _merge_leaves(
         self,

@@ -14,6 +14,17 @@ Database file: `bench.db` (gitignored).
 | Full scan (score = n)     | 4.8 lookups/sec   | 1,000 queries, 100,000 hits, 210.39s            |
 | Range query (PK)          | 0.84 ms           | 100 rows (id 40000..40099)                      |
 
+## Variable-length leaf density (20,000 rows)
+
+Compares packing against the old fixed 100-byte slot layout
+(~37 keys per leaf).
+
+| Workload                  | Leaf pages | Avg keys/leaf | PK lookups  |
+|---------------------------|------------|---------------|-------------|
+| tiny (~10 bytes)          | 215        | 93.0          | 4,314/sec   |
+| mixed (10..500 bytes)     | 2306       | 8.7           | 6,519/sec   |
+| old fixed-slot (≈37/leaf) | ~541       | ~37           | (reference) |
+
 ## How to read these
 
 - **Bulk insert (autocommit)** — one SQL INSERT per row, each ending in its
@@ -25,3 +36,8 @@ Database file: `bench.db` (gitignored).
 - **Full scan** — `WHERE score = n` walks every leaf because `score` is not
   the primary key. That is intentionally much slower.
 - **Range query** — walks a contiguous leaf chain via `range_scan`.
+- **Leaf density** — tiny (~10-byte) values pack ~2.5× denser than the old
+  fixed ~37 keys/leaf (215 leaf pages vs ~541). Mixed 10..500-byte values
+  need more leaf pages because many payloads are larger than the old
+  100-byte cap allowed at all; variable packing still avoids padding every
+  short row to 100 bytes.

@@ -280,7 +280,9 @@ class TestDeleteUpdate(unittest.TestCase):
         db = Database(self.path)
         try:
             self._seed_users(db)
-            long_name = "x" * 200
+            from pagedb_core.rowcodec import MAX_TEXT_BYTES
+
+            long_name = "x" * (MAX_TEXT_BYTES + 1)
             with self.assertRaises(ValueTooLongError):
                 db.execute(
                     f"UPDATE users SET name = '{long_name}' WHERE id = 1"
