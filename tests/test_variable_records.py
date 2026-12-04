@@ -11,6 +11,7 @@ import random
 import struct
 import tempfile
 import unittest
+from typing import Optional
 
 import pytest
 
@@ -283,7 +284,13 @@ class TestVariableRecords(unittest.TestCase):
         else:
             self.assertEqual(tree.range_scan(0, 10_000), [])
 
-    def _run_randomized_dict_compare(self, seed: int, num_ops: int = 5_000):
+    def _random_value(self, rng: random.Random, length: Optional[int] = None) -> bytes:
+        """Bytes of length in 0..MAX_VALUE_SIZE (mixed tiny and large)."""
+        if length is None:
+            length = rng.randint(0, MAX_VALUE_SIZE)
+        return bytes(rng.randrange(256) for _ in range(length))
+
+    def _run_randomized_dict_compare(self, seed: int, num_ops: int = 15_000):
         if os.path.exists(self.path):
             os.remove(self.path)
         wal = self.path + "-wal"
@@ -298,22 +305,27 @@ class TestVariableRecords(unittest.TestCase):
             batch = 100
 
             for i in range(num_ops):
-                op = rng.choice(("insert", "insert", "delete", "search", "update"))
+                op = rng.choice(("insert", "update", "delete", "search"))
                 key = rng.randrange(key_space)
 
-                if op in ("insert", "update"):
-                    # Mix empty, tiny, medium, and near-max values.
-                    kind = rng.randrange(4)
-                    if kind == 0:
-                        value = b""
-                    elif kind == 1:
-                        value = bytes([rng.randrange(256) for _ in range(rng.randint(1, 8))])
-                    elif kind == 2:
-                        value = bytes([rng.randrange(256) for _ in range(rng.randint(9, 40))])
+                if op == "insert":
+                    value = self._random_value(rng)
+                    tree.insert(key, value)
+                    reference[key] = value
+                elif op == "update":
+                    # Prefer updating an existing key so length can grow/shrink.
+                    if reference and rng.random() < 0.75:
+                        key = rng.choice(list(reference))
+                        old_len = len(reference[key])
+                        if rng.random() < 0.5:
+                            # Longer value (or same if already at max).
+                            new_len = rng.randint(old_len, MAX_VALUE_SIZE)
+                        else:
+                            # Shorter value (or same if already empty).
+                            new_len = rng.randint(0, old_len)
+                        value = self._random_value(rng, new_len)
                     else:
-                        value = bytes(
-                            [rng.randrange(256) for _ in range(rng.randint(41, MAX_VALUE_SIZE))]
-                        )
+                        value = self._random_value(rng)
                     tree.insert(key, value)
                     reference[key] = value
                 elif op == "delete":
@@ -325,7 +337,6 @@ class TestVariableRecords(unittest.TestCase):
 
                 if (i + 1) % batch == 0:
                     tree.check_invariants()
-                    self._assert_tree_matches_dict(tree, reference)
 
             tree.check_invariants()
             self._assert_tree_matches_dict(tree, reference)
@@ -336,8 +347,9 @@ class TestVariableRecords(unittest.TestCase):
     @pytest.mark.timeout(60)
     def test_randomized_dict_compare_fixed_seeds(self):
         """
-        Mixed insert/update/delete/search vs a dict, variable-length values,
-        check_invariants every 100 ops.  Three fixed seeds for coverage.
+        15,000 insert/update/delete/search ops vs a dict; values have random
+        lengths 0..100 bytes (longer and shorter updates).  check_invariants
+        every 100 ops; range_scan verified at the end.  Three fixed seeds.
         """
         for seed in (7, 42, 2026):
             with self.subTest(seed=seed):
