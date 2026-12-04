@@ -134,9 +134,15 @@ class Database:
             raise TransactionError(
                 "Already in a transaction (nested BEGIN is not supported)"
             )
-        # Snapshot catalog so ROLLBACK can restore table list + roots.
+        # Snapshot catalog so ROLLBACK can restore table list + roots
+        # and row counts (planner estimates must match after ROLLBACK).
         self._txn_tables = {
-            name: TableInfo(info.name, list(info.columns), info.root_page)
+            name: TableInfo(
+                info.name,
+                list(info.columns),
+                info.root_page,
+                info.row_count,
+            )
             for name, info in self.tables.items()
         }
         self.pager.begin_transaction()
@@ -169,7 +175,12 @@ class Database:
         self.tables.clear()
         self.trees.clear()
         for name, info in self._txn_tables.items():
-            restored = TableInfo(info.name, list(info.columns), info.root_page)
+            restored = TableInfo(
+                info.name,
+                list(info.columns),
+                info.root_page,
+                info.row_count,
+            )
             self.tables[name] = restored
             # Re-attach trees at the old root so in-memory roots match disk.
             self.trees[name] = BPlusTree.attach(self.pager, restored.root_page)
@@ -191,18 +202,24 @@ class Database:
             )
 
         tree = BPlusTree.create_new_tree(self.pager)
-        info = TableInfo(stmt.name, list(stmt.columns), tree.root)
+        info = TableInfo(
+            stmt.name, list(stmt.columns), tree.root, row_count=0
+        )
         self.tables[stmt.name] = info
         self.trees[stmt.name] = tree
         self._write_catalog()
 
     def _sync_root(self, table_name: str) -> None:
-        """If a split/merge changed the root, save it in the catalog."""
+        """
+        Persist catalog fields after a mutation.
+
+        Updates the root page number if a split/merge moved it, and always
+        rewrites the catalog so row_count changes are durable too.
+        """
         info = self.tables[table_name]
         tree = self.trees[table_name]
-        if info.root_page != tree.root:
-            info.root_page = tree.root
-            self._write_catalog()
+        info.root_page = tree.root
+        self._write_catalog()
 
     # ------------------------------------------------------------------
     # Catalog page (page 1)
@@ -217,6 +234,7 @@ class Database:
             num_tables     uint16
             for each table:
                 root_page  uint32
+                row_count  uint32   (format version 4+)
                 name_len   uint8
                 name       bytes
                 num_cols   uint8
@@ -240,11 +258,13 @@ class Database:
                 raise SQLSyntaxError(f"Table name too long: {name!r}")
 
             # Need enough room for this table's fixed header at least.
-            needed = 4 + 1 + len(name_bytes) + 1
+            needed = 4 + 4 + 1 + len(name_bytes) + 1
             if offset + needed > PAGE_SIZE:
                 raise SQLSyntaxError("Catalog page is full")
 
             struct.pack_into("<I", buf, offset, info.root_page)
+            offset += 4
+            struct.pack_into("<I", buf, offset, info.row_count)
             offset += 4
             buf[offset] = len(name_bytes)
             offset += 1
@@ -291,6 +311,8 @@ class Database:
         for _ in range(num_tables):
             (root_page,) = struct.unpack_from("<I", page, offset)
             offset += 4
+            (row_count,) = struct.unpack_from("<I", page, offset)
+            offset += 4
 
             name_len = page[offset]
             offset += 1
@@ -310,6 +332,6 @@ class Database:
                 col_type = "INT" if type_tag == 1 else "TEXT"
                 columns.append((col_name, col_type))
 
-            info = TableInfo(name, columns, root_page)
+            info = TableInfo(name, columns, root_page, row_count)
             self.tables[name] = info
             self.trees[name] = BPlusTree.attach(self.pager, root_page)

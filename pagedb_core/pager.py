@@ -26,9 +26,10 @@ MAGIC = b"PAGEDB01"
 
 # On-disk format version.  Bumped when the page / value layout changes in
 # a way that old files cannot be read (variable-length leaves, then
-# TEXT fields using a 2-byte length for larger values).
+# TEXT fields using a 2-byte length for larger values, then catalog
+# row counts for the query planner).
 # Version 0 / missing = pre-variable-record files (no longer supported).
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 
 # Header layout inside page 0:
 #   bytes 0-7   : MAGIC           (8 bytes)

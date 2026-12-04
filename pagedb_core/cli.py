@@ -85,6 +85,10 @@ def format_result(result: dict[str, Any]) -> str:
 
     action = result.get("action")
     table = result.get("table", "")
+    if action == "explain":
+        # Planner lines already formatted: Plan / Condition / Estimated rows.
+        lines = result.get("lines") or []
+        return "\n".join(str(line) for line in lines)
     if action == "create_table":
         return f"Created table {table}."
     if action == "insert":

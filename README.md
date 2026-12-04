@@ -17,30 +17,31 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
                  ┌─────────────────────┐
                  │      Database       │
                  │  tokenize → parse   │
-                 │  → execute          │
+                 │  → plan → execute   │
                  └──────────┬──────────┘
                             │
-              ┌─────────────┼─────────────┐
-              ▼             ▼             ▼
-         Catalog        B+ tree       Row codec
-        (page 1)     (per table)   (pack values)
-              │             │
-              └──────┬──────┘
-                     ▼
-              ┌─────────────┐         ┌──────────┐
-              │    Pager    │◄───────►│   WAL    │
-              │  4 KiB pages│  log    │ *.db-wal │
-              └──────┬──────┘  first  └──────────┘
-                     ▼
-              ┌─────────────┐
-              │  mydb.db    │
-              └─────────────┘
+         ┌──────────────────┼──────────────────┐
+         ▼                  ▼                  ▼
+    Catalog +          Planner            B+ tree
+    row counts      (EXPLAIN path)      (per table)
+         │                  │                  │
+         └────────────┬─────┴──────────────────┘
+                      ▼
+               ┌─────────────┐         ┌──────────┐
+               │    Pager    │◄───────►│   WAL    │
+               │  4 KiB pages│  log    │ *.db-wal │
+               └──────┬──────┘  first  └──────────┘
+                      ▼
+               ┌─────────────┐
+               │  mydb.db    │
+               └─────────────┘
 ```
 
 | Layer | Role |
 |-------|------|
 | **CLI** | Interactive SQL shell |
-| **Database / SQL** | Tokenize, parse, and run `CREATE` / `INSERT` / `SELECT` / `DELETE` / `UPDATE` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `INSERT` / `SELECT` / `DELETE` / `UPDATE` / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Planner** | Rule-based access path (`PK_POINT_LOOKUP`, `PK_RANGE_SCAN`, `FULL_TABLE_SCAN`); powers `EXPLAIN` and the executor |
 | **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge |
 | **Pager** | Fixed-size pages, cache, allocate; defers main-file writes inside a transaction |
 | **WAL** | Log pages before writing the main file; redo on open; one fsync per COMMIT batch |
@@ -75,6 +76,10 @@ id | name
 ---+-----
 2  | Bob
 1 row
+pagedb> EXPLAIN SELECT * FROM users WHERE id >= 1 AND id <= 2;
+Plan: PK_RANGE_SCAN on users
+Condition: id >= 1 AND id <= 2
+Estimated rows: ~2
 pagedb> UPDATE users SET name = 'Robert' WHERE id = 2;
 1 row updated
 pagedb> DELETE FROM users WHERE id = 1;
@@ -93,6 +98,10 @@ Transactions: `BEGIN` ... `COMMIT` groups many changes into one durable
 unit (one WAL fsync for the batch). `ROLLBACK` undoes everything since
 `BEGIN`. Outside a transaction, each `INSERT` / `CREATE TABLE` /
 `DELETE` / `UPDATE` still autocommits on its own.
+
+`EXPLAIN` shows the access path the executor will use (`PK_POINT_LOOKUP`,
+`PK_RANGE_SCAN`, or `FULL_TABLE_SCAN`) without changing any data. Full-scan
+estimates use the real per-table row count stored in the catalog.
 
 ## Tests
 
@@ -145,6 +154,9 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 ## Limitations and tradeoffs
 
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
+- **Rule-based planner only** — no cost model or secondary indexes; non-key
+  filters always full-scan. Range estimates are the inclusive key window
+  (`high - low + 1`), not a histogram of actual matches.
 - **Variable-length values, 1,000-byte cap** — leaf pages pack records with a
   slot directory (key + offset + length) and payloads growing from the end of
   the page. Values may be any length up to `MAX_VALUE_SIZE` (1,000 bytes);
@@ -153,16 +165,17 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
   capped so tag + length + data still fit in that budget.
 - **No updating the primary key** — `UPDATE ... SET id = ...` is rejected; change
   non-key columns only. To “move” a key, delete the old row and insert a new one.
-- **No old-file compatibility** — the file header carries a format version.
-  Databases from before variable-length leaves are rejected with
-  “unsupported file format version”.
+- **No old-file compatibility** — the file header carries a format version
+  (currently 4, which stores per-table row counts in the catalog). Older files
+  are rejected with “unsupported file format version”.
 - **DELETE / UPDATE need a WHERE** — bare `DELETE FROM t` / `UPDATE t SET ...`
-  without `WHERE` is not supported.
+  without `WHERE` is not supported. `EXPLAIN` only wraps `SELECT` / `UPDATE` /
+  `DELETE`.
 - **SQL tree free pages** — B+ tree delete rebalances and can free pages for
   standalone trees; catalog-owned SQL tables do not yet reuse freed pages
   (pages may leak until a later free-list wiring).
 - **One table per tree** — each table owns its own B+ tree; the catalog on page 1
-  remembers schemas and root pages.
+  remembers schemas, root pages, and row counts.
 - **Single-threaded** — no concurrent connections or locking protocol.
 - **No nested transactions** — a second `BEGIN` (or `COMMIT`/`ROLLBACK`
   without `BEGIN`) raises `TransactionError`.

@@ -36,6 +36,7 @@ KEYWORDS = {
     "DELETE",
     "UPDATE",
     "SET",
+    "EXPLAIN",
 }
 
 

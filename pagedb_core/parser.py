@@ -10,6 +10,7 @@ Supported shapes (keywords already uppercased by the tokenizer):
     SELECT * FROM name WHERE col >= a AND col <= b
     DELETE FROM name WHERE ...
     UPDATE name SET col = value [, ...] WHERE ...
+    EXPLAIN <SELECT | UPDATE | DELETE statement>
     BEGIN
     COMMIT
     ROLLBACK
@@ -90,8 +91,27 @@ class Rollback:
     """Undo everything since BEGIN (ROLLBACK)."""
 
 
+@dataclass
+class Explain:
+    """
+    EXPLAIN <SELECT | UPDATE | DELETE> — show the plan, do not run it.
+
+    `statement` is the inner Select / Update / Delete object.
+    """
+
+    statement: Union[Select, Update, Delete]
+
+
 Statement = Union[
-    CreateTable, Insert, Select, Delete, Update, Begin, Commit, Rollback
+    CreateTable,
+    Insert,
+    Select,
+    Delete,
+    Update,
+    Explain,
+    Begin,
+    Commit,
+    Rollback,
 ]
 
 
@@ -159,6 +179,8 @@ def parse(tokens: list[Token]) -> Statement:
         stmt = _parse_delete(cur)
     elif first.kind == "KEYWORD" and first.value == "UPDATE":
         stmt = _parse_update(cur)
+    elif first.kind == "KEYWORD" and first.value == "EXPLAIN":
+        stmt = _parse_explain(cur)
     elif first.kind == "KEYWORD" and first.value == "BEGIN":
         stmt = _parse_begin(cur)
     elif first.kind == "KEYWORD" and first.value == "COMMIT":
@@ -168,7 +190,7 @@ def parse(tokens: list[Token]) -> Statement:
     else:
         raise SQLSyntaxError(
             f"Statement must start with CREATE, INSERT, SELECT, "
-            f"DELETE, UPDATE, BEGIN, COMMIT, or ROLLBACK, "
+            f"DELETE, UPDATE, EXPLAIN, BEGIN, COMMIT, or ROLLBACK, "
             f"got {first.value!r}"
         )
 
@@ -182,6 +204,28 @@ def parse(tokens: list[Token]) -> Statement:
 # ---------------------------------------------------------------------------
 # Individual statement parsers
 # ---------------------------------------------------------------------------
+
+
+def _parse_explain(cur: _Cursor) -> Explain:
+    """EXPLAIN followed by a SELECT, UPDATE, or DELETE statement."""
+    cur.expect_keyword("EXPLAIN")
+    nxt = cur.peek()
+    if nxt is None or nxt.kind != "KEYWORD":
+        raise SQLSyntaxError(
+            "EXPLAIN needs a SELECT, UPDATE, or DELETE statement"
+        )
+    if nxt.value == "SELECT":
+        inner: Union[Select, Update, Delete] = _parse_select(cur)
+    elif nxt.value == "UPDATE":
+        inner = _parse_update(cur)
+    elif nxt.value == "DELETE":
+        inner = _parse_delete(cur)
+    else:
+        raise SQLSyntaxError(
+            "EXPLAIN only supports SELECT, UPDATE, or DELETE, "
+            f"got {nxt.value!r}"
+        )
+    return Explain(statement=inner)
 
 
 def _parse_begin(cur: _Cursor) -> Begin:
