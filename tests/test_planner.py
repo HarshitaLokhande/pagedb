@@ -99,8 +99,37 @@ class TestPlanChoice(unittest.TestCase):
         )
         plan = plan_statement(stmt, self.tables)
         self.assertEqual(plan.access_method, PK_RANGE_SCAN)
-        self.assertEqual(plan.estimated_rows, 101)  # 200 - 100 + 1
+        # Window width 101, but capped at table row_count (10).
+        self.assertEqual(plan.estimated_rows, 10)
         self.assertIsInstance(plan.condition, RangeWhere)
+
+    def test_open_upper_bound_range_estimate(self):
+        stmt = parse(tokenize("SELECT * FROM users WHERE id >= 2"))
+        plan = plan_statement(stmt, self.tables)
+        self.assertEqual(plan.access_method, PK_RANGE_SCAN)
+        self.assertEqual(plan.estimated_rows, 5)  # row_count // 2
+
+    def test_open_lower_bound_range_estimate(self):
+        stmt = parse(tokenize("SELECT * FROM users WHERE id <= 5"))
+        plan = plan_statement(stmt, self.tables)
+        self.assertEqual(plan.access_method, PK_RANGE_SCAN)
+        self.assertEqual(plan.estimated_rows, 5)  # row_count // 2
+
+    def test_bounded_range_estimate(self):
+        stmt = parse(
+            tokenize("SELECT * FROM users WHERE id >= 2 AND id <= 4")
+        )
+        plan = plan_statement(stmt, self.tables)
+        self.assertEqual(plan.access_method, PK_RANGE_SCAN)
+        self.assertEqual(plan.estimated_rows, 3)  # 4 - 2 + 1
+
+    def test_range_wider_than_table_capped(self):
+        stmt = parse(
+            tokenize("SELECT * FROM users WHERE id >= 1 AND id <= 1000")
+        )
+        plan = plan_statement(stmt, self.tables)
+        self.assertEqual(plan.access_method, PK_RANGE_SCAN)
+        self.assertEqual(plan.estimated_rows, 10)  # capped at row_count
 
     def test_select_no_where_is_full_scan(self):
         stmt = parse(tokenize("SELECT * FROM users"))
@@ -224,7 +253,8 @@ class TestExplainIntegration(unittest.TestCase):
             text = "\n".join(result["lines"])
             self.assertIn("Plan: PK_RANGE_SCAN on users", text)
             self.assertIn("Condition: id >= 100 AND id <= 200", text)
-            self.assertIn("Estimated rows: ~101", text)
+            # Width 101 exceeds the 5-row table → capped at row_count.
+            self.assertIn("Estimated rows: ~5", text)
         finally:
             db.close()
 

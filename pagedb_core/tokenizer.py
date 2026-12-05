@@ -31,6 +31,12 @@ KEYWORDS = {
     "FROM",
     "WHERE",
     "AND",
+    "OR",
+    "NOT",
+    "LIKE",
+    "IN",
+    "BETWEEN",
+    "AS",
     "INT",
     "TEXT",
     "BEGIN",
@@ -95,7 +101,7 @@ def tokenize(sql: str) -> list[Token]:
             i += 1
             continue
 
-        # --- operators: >=, <=, = ---
+        # --- operators: >=, <=, <>, !=, >, <, = ---
         if ch == ">" and i + 1 < n and sql[i + 1] == "=":
             tokens.append(Token("OP", ">="))
             i += 2
@@ -103,6 +109,22 @@ def tokenize(sql: str) -> list[Token]:
         if ch == "<" and i + 1 < n and sql[i + 1] == "=":
             tokens.append(Token("OP", "<="))
             i += 2
+            continue
+        if ch == "<" and i + 1 < n and sql[i + 1] == ">":
+            tokens.append(Token("OP", "<>"))
+            i += 2
+            continue
+        if ch == "!" and i + 1 < n and sql[i + 1] == "=":
+            tokens.append(Token("OP", "!="))
+            i += 2
+            continue
+        if ch == ">":
+            tokens.append(Token("OP", ">"))
+            i += 1
+            continue
+        if ch == "<":
+            tokens.append(Token("OP", "<"))
+            i += 1
             continue
         if ch == "=":
             tokens.append(Token("OP", "="))

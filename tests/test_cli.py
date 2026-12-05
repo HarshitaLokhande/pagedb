@@ -73,6 +73,18 @@ class TestFormatResult(unittest.TestCase):
         )
         self.assertIn("users", text)
         self.assertRegex(text.lower(), r"insert")
+        self.assertIn("1 row", text)
+
+    def test_insert_multi_row_result(self):
+        text = format_result(
+            {
+                "ok": True,
+                "action": "insert",
+                "table": "users",
+                "rowcount": 3,
+            }
+        )
+        self.assertIn("3 rows", text)
 
     def test_begin_commit_rollback_result(self):
         self.assertRegex(

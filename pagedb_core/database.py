@@ -152,6 +152,17 @@ class Database:
                 self._rollback()
                 return {"ok": True, "action": "rollback"}
 
+            # Multi-row INSERT must be atomic even in autocommit mode:
+            # wrap it in an implicit transaction so a mid-statement error
+            # rolls back every row from that INSERT.
+            implicit_multi_insert = (
+                isinstance(stmt, Insert)
+                and len(stmt.rows) > 1
+                and not self.pager.in_transaction
+            )
+            if implicit_multi_insert:
+                self._begin()
+
             # --- data / schema statements ---
             try:
                 result = execute_statement(
@@ -175,6 +186,15 @@ class Database:
                     f"rolled back. Commit in smaller batches to stay under "
                     f"the limit."
                 ) from exc
+            except Exception:
+                if implicit_multi_insert and self.pager.in_transaction:
+                    self._rollback()
+                raise
+
+            if implicit_multi_insert:
+                self._commit()
+                return result
+
             # Autocommit only when we are NOT inside an explicit transaction.
             if (
                 isinstance(

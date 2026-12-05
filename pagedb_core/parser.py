@@ -6,22 +6,25 @@ Supported shapes (keywords already uppercased by the tokenizer):
     CREATE TABLE name (col TYPE, ...)
     CREATE INDEX name ON table (column)
     DROP INDEX name
-    INSERT INTO name VALUES (v1, v2, ...)
-    SELECT * FROM name
-    SELECT * FROM name WHERE col = value
-    SELECT * FROM name WHERE col = v AND other = w
-    SELECT * FROM name WHERE col >= a AND col <= b
-    SELECT * FROM name [WHERE ...] [ORDER BY col [ASC|DESC]] [LIMIT n]
+    INSERT INTO name [(col, ...)] VALUES (v1, ...), (v2, ...), ...
+    SELECT * | col [AS alias], ... FROM name
+    SELECT * FROM name WHERE <expr>
     SELECT COUNT(*) / MIN(col) / MAX(col) FROM name [WHERE ...]
+    SELECT ... [WHERE ...] [ORDER BY col [ASC|DESC]] [LIMIT n]
     DELETE FROM name WHERE ...
     UPDATE name SET col = value [, ...] WHERE ...
     EXPLAIN <SELECT | UPDATE | DELETE statement>
     BEGIN
     COMMIT
     ROLLBACK
+
+WHERE expressions support = != <> < <= > >=, AND, OR, NOT, parentheses,
+IN (list), BETWEEN a AND b, and LIKE with % / _ on TEXT.  Precedence:
+NOT, then AND, then OR.  Simple legacy shapes still canonicalize to
+EqualWhere / RangeWhere / AndWhere so older planner tests keep working.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Union
 
 from pagedb_core.errors import SQLSyntaxError
@@ -57,8 +60,17 @@ class DropIndex:
 
 @dataclass
 class Insert:
+    """
+    INSERT INTO table [(cols)] VALUES (...), (...), ...
+
+    `values` is the first row (legacy field used by older tests).
+    `rows` holds every value tuple.  `columns` is None when omitted.
+    """
+
     table: str
     values: list[Union[int, str]]
+    columns: Optional[list[str]] = None
+    rows: list[list[Union[int, str]]] = field(default_factory=list)
 
 
 @dataclass
@@ -82,6 +94,51 @@ class AndWhere:
 
 
 @dataclass
+class CompareWhere:
+    """col <op> literal for ops other than a lone canonical '='."""
+
+    column: str
+    op: str  # = != <> < <= > >=
+    value: Union[int, str]
+
+
+@dataclass
+class LikeWhere:
+    column: str
+    pattern: str
+
+
+@dataclass
+class InWhere:
+    column: str
+    values: list[Union[int, str]]
+
+
+@dataclass
+class BetweenWhere:
+    column: str
+    low: Union[int, str]
+    high: Union[int, str]
+
+
+@dataclass
+class NotWhere:
+    expr: "WhereExpr"
+
+
+@dataclass
+class BoolAnd:
+    left: "WhereExpr"
+    right: "WhereExpr"
+
+
+@dataclass
+class BoolOr:
+    left: "WhereExpr"
+    right: "WhereExpr"
+
+
+@dataclass
 class OrderBy:
     """ORDER BY column [ASC|DESC] — direction is always 'ASC' or 'DESC'."""
 
@@ -102,15 +159,31 @@ class Aggregate:
     column: Optional[str]
 
 
+# Full WHERE tree (includes legacy EqualWhere / RangeWhere / AndWhere).
+WhereExpr = Union[
+    EqualWhere,
+    RangeWhere,
+    AndWhere,
+    CompareWhere,
+    LikeWhere,
+    InWhere,
+    BetweenWhere,
+    NotWhere,
+    BoolAnd,
+    BoolOr,
+]
+
 # WHERE shapes the planner / executor understand.
-WhereClause = Union[EqualWhere, RangeWhere, AndWhere]
+WhereClause = WhereExpr
 
 
 @dataclass
 class Select:
     table: str
     where: Optional[WhereClause]
-    # None means SELECT *; otherwise exactly one aggregate (no mixing).
+    # None means SELECT *; otherwise [(column, alias_or_None), ...].
+    select_list: Optional[list[tuple[str, Optional[str]]]] = None
+    # None means SELECT * / columns; otherwise exactly one aggregate.
     aggregate: Optional[Aggregate] = None
     order_by: Optional[OrderBy] = None
     limit: Optional[int] = None
@@ -380,28 +453,62 @@ def _parse_insert(cur: _Cursor) -> Insert:
     table = cur.expect("IDENT").value
     assert isinstance(table, str)
 
-    cur.expect_keyword("VALUES")
-    cur.expect("LPAREN")
+    columns: Optional[list[str]] = None
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "LPAREN":
+        cur.next()
+        columns = []
+        while True:
+            col = cur.expect("IDENT").value
+            assert isinstance(col, str)
+            columns.append(col)
+            nxt = cur.peek()
+            if nxt is not None and nxt.kind == "COMMA":
+                cur.next()
+                continue
+            break
+        cur.expect("RPAREN")
+        if not columns:
+            raise SQLSyntaxError("INSERT column list cannot be empty")
 
-    values: list[Union[int, str]] = []
+    cur.expect_keyword("VALUES")
+    rows: list[list[Union[int, str]]] = []
     while True:
-        values.append(_parse_literal(cur))
+        cur.expect("LPAREN")
+        values: list[Union[int, str]] = []
+        while True:
+            values.append(_parse_literal(cur))
+            nxt = cur.peek()
+            if nxt is not None and nxt.kind == "COMMA":
+                cur.next()
+                continue
+            break
+        cur.expect("RPAREN")
+        rows.append(values)
+
         nxt = cur.peek()
         if nxt is not None and nxt.kind == "COMMA":
             cur.next()
             continue
         break
 
-    cur.expect("RPAREN")
-    return Insert(table=table, values=values)
+    if not rows:
+        raise SQLSyntaxError("INSERT needs at least one VALUES row")
+
+    return Insert(
+        table=table,
+        values=list(rows[0]),
+        columns=columns,
+        rows=rows,
+    )
 
 
 def _parse_select(cur: _Cursor) -> Select:
     cur.expect_keyword("SELECT")
 
-    # Projection: either SELECT * or exactly one aggregate.
-    # Mixing aggregates with plain columns / * is refused with a clear error.
+    # Projection: SELECT * | aggregate | col [AS alias], ...
     aggregate: Optional[Aggregate] = None
+    select_list: Optional[list[tuple[str, Optional[str]]]] = None
     nxt = cur.peek()
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value in (
         "COUNT",
@@ -426,11 +533,7 @@ def _parse_select(cur: _Cursor) -> Select:
                 "(use SELECT * or a single aggregate)"
             )
     else:
-        # Plain column lists are not supported; give a clear hint.
-        raise SQLSyntaxError(
-            "SELECT needs * or an aggregate "
-            "(COUNT(*), MIN(col), MAX(col))"
-        )
+        select_list = _parse_select_list(cur)
 
     cur.expect_keyword("FROM")
     table = cur.expect("IDENT").value
@@ -460,10 +563,43 @@ def _parse_select(cur: _Cursor) -> Select:
     return Select(
         table=table,
         where=where,
+        select_list=select_list,
         aggregate=aggregate,
         order_by=order_by,
         limit=limit,
     )
+
+
+def _parse_select_list(
+    cur: _Cursor,
+) -> list[tuple[str, Optional[str]]]:
+    """Parse col [AS alias], col2, ... (at least one column)."""
+    items: list[tuple[str, Optional[str]]] = []
+    while True:
+        col_tok = cur.peek()
+        if col_tok is None or col_tok.kind != "IDENT":
+            raise SQLSyntaxError(
+                "SELECT needs * , an aggregate, or a column list"
+            )
+        col = cur.expect("IDENT").value
+        assert isinstance(col, str)
+
+        alias: Optional[str] = None
+        nxt = cur.peek()
+        if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "AS":
+            cur.expect_keyword("AS")
+            alias = cur.expect("IDENT").value
+            assert isinstance(alias, str)
+
+        items.append((col, alias))
+
+        nxt = cur.peek()
+        if nxt is not None and nxt.kind == "COMMA":
+            cur.next()
+            continue
+        break
+
+    return items
 
 
 def _parse_aggregate(cur: _Cursor) -> Aggregate:
@@ -563,51 +699,184 @@ def _parse_update(cur: _Cursor) -> Update:
     return Update(table=table, assignments=assignments, where=where)
 
 
+# ---------------------------------------------------------------------------
+# WHERE expression parser (OR < AND < NOT < predicate)
+# ---------------------------------------------------------------------------
+
+
 def _parse_where(cur: _Cursor) -> WhereClause:
     cur.expect_keyword("WHERE")
+    expr = _parse_or_expr(cur)
+    return _canonicalize_where(expr)
+
+
+def _parse_or_expr(cur: _Cursor) -> WhereExpr:
+    left = _parse_and_expr(cur)
+    while True:
+        nxt = cur.peek()
+        if nxt is None or nxt.kind != "KEYWORD" or nxt.value != "OR":
+            break
+        cur.expect_keyword("OR")
+        right = _parse_and_expr(cur)
+        left = BoolOr(left=left, right=right)
+    return left
+
+
+def _parse_and_expr(cur: _Cursor) -> WhereExpr:
+    left = _parse_not_expr(cur)
+    while True:
+        nxt = cur.peek()
+        if nxt is None or nxt.kind != "KEYWORD" or nxt.value != "AND":
+            break
+        cur.expect_keyword("AND")
+        right = _parse_not_expr(cur)
+        left = BoolAnd(left=left, right=right)
+    return left
+
+
+def _parse_not_expr(cur: _Cursor) -> WhereExpr:
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "NOT":
+        cur.expect_keyword("NOT")
+        return NotWhere(expr=_parse_not_expr(cur))
+    return _parse_predicate(cur)
+
+
+def _parse_predicate(cur: _Cursor) -> WhereExpr:
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "LPAREN":
+        cur.next()
+        expr = _parse_or_expr(cur)
+        cur.expect("RPAREN")
+        return expr
+
     col = cur.expect("IDENT").value
     assert isinstance(col, str)
 
-    op = cur.expect("OP").value
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "IN":
+        return _parse_in(cur, col)
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "BETWEEN":
+        return _parse_between(cur, col)
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "LIKE":
+        return _parse_like(cur, col)
 
-    # Equality: col = value [AND col2 = value2 ...]
+    op_tok = cur.expect("OP")
+    op = op_tok.value
+    assert isinstance(op, str)
+    if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
+        raise SQLSyntaxError(f"Unsupported WHERE operator {op!r}")
+    value = _parse_literal(cur)
     if op == "=":
-        value = _parse_literal(cur)
-        conditions = [EqualWhere(column=col, value=value)]
-        while True:
-            nxt = cur.peek()
-            if (
-                nxt is None
-                or nxt.kind != "KEYWORD"
-                or nxt.value != "AND"
-            ):
+        return EqualWhere(column=col, value=value)
+    return CompareWhere(column=col, op=op, value=value)
+
+
+def _parse_in(cur: _Cursor, col: str) -> InWhere:
+    cur.expect_keyword("IN")
+    cur.expect("LPAREN")
+    values: list[Union[int, str]] = []
+    while True:
+        values.append(_parse_literal(cur))
+        nxt = cur.peek()
+        if nxt is not None and nxt.kind == "COMMA":
+            cur.next()
+            continue
+        break
+    cur.expect("RPAREN")
+    if not values:
+        raise SQLSyntaxError("IN list cannot be empty")
+    return InWhere(column=col, values=values)
+
+
+def _parse_between(cur: _Cursor, col: str) -> BetweenWhere:
+    cur.expect_keyword("BETWEEN")
+    low = _parse_literal(cur)
+    cur.expect_keyword("AND")
+    high = _parse_literal(cur)
+    return BetweenWhere(column=col, low=low, high=high)
+
+
+def _parse_like(cur: _Cursor, col: str) -> LikeWhere:
+    cur.expect_keyword("LIKE")
+    tok = cur.next()
+    if tok.kind != "STRING":
+        raise SQLSyntaxError(
+            f"LIKE needs a string pattern, got {tok.value!r}"
+        )
+    assert isinstance(tok.value, str)
+    return LikeWhere(column=col, pattern=tok.value)
+
+
+def _flatten_bool_and(expr: WhereExpr) -> list[WhereExpr]:
+    """Flatten a left/right BoolAnd tree into a list of conjuncts."""
+    if isinstance(expr, BoolAnd):
+        return _flatten_bool_and(expr.left) + _flatten_bool_and(expr.right)
+    return [expr]
+
+
+def _as_equal(expr: WhereExpr) -> Optional[EqualWhere]:
+    if isinstance(expr, EqualWhere):
+        return expr
+    if isinstance(expr, CompareWhere) and expr.op == "=":
+        return EqualWhere(column=expr.column, value=expr.value)
+    return None
+
+
+def _canonicalize_where(expr: WhereExpr) -> WhereClause:
+    """
+    Collapse common shapes back to EqualWhere / RangeWhere / AndWhere
+    so Day 12 / Day 20 tests keep seeing the same objects.
+    """
+    # Single equality.
+    eq = _as_equal(expr)
+    if eq is not None:
+        return eq
+
+    # Flat AND of only equalities → AndWhere (or EqualWhere if one).
+    if isinstance(expr, BoolAnd):
+        parts = _flatten_bool_and(expr)
+        equals: list[EqualWhere] = []
+        all_eq = True
+        for p in parts:
+            e = _as_equal(p)
+            if e is None:
+                all_eq = False
                 break
-            cur.expect_keyword("AND")
-            col_n = cur.expect("IDENT").value
-            assert isinstance(col_n, str)
-            cur.expect("OP", "=")
-            val_n = _parse_literal(cur)
-            conditions.append(EqualWhere(column=col_n, value=val_n))
-        if len(conditions) == 1:
-            return conditions[0]
-        return AndWhere(conditions=conditions)
+            equals.append(e)
+        if all_eq and equals:
+            if len(equals) == 1:
+                return equals[0]
+            return AndWhere(conditions=equals)
 
-    # Range: col >= low AND col <= high  (same column both sides)
-    if op == ">=":
-        low = _parse_int_literal(cur)
-        cur.expect_keyword("AND")
-        col2 = cur.expect("IDENT").value
-        if col2 != col:
-            raise SQLSyntaxError(
-                "Range query must use the same column on both sides"
-            )
-        cur.expect("OP", "<=")
-        high = _parse_int_literal(cur)
-        return RangeWhere(column=col, low=low, high=high)
+        # Classic inclusive PK range: col >= lo AND col <= hi
+        if len(parts) == 2:
+            range_where = _try_classic_range(parts[0], parts[1])
+            if range_where is not None:
+                return range_where
+            range_where = _try_classic_range(parts[1], parts[0])
+            if range_where is not None:
+                return range_where
 
-    raise SQLSyntaxError(
-        f"Unsupported WHERE operator {op!r}; "
-        f"use '=' or a '>= ... AND ... <=' range"
+    return expr
+
+
+def _try_classic_range(
+    left: WhereExpr, right: WhereExpr
+) -> Optional[RangeWhere]:
+    """Match col >= lo AND col <= hi (same column, INT bounds)."""
+    if not isinstance(left, CompareWhere) or not isinstance(
+        right, CompareWhere
+    ):
+        return None
+    if left.op != ">=" or right.op != "<=":
+        return None
+    if left.column != right.column:
+        return None
+    if not isinstance(left.value, int) or not isinstance(right.value, int):
+        return None
+    return RangeWhere(
+        column=left.column, low=left.value, high=right.value
     )
 
 
@@ -624,11 +893,74 @@ def _parse_literal(cur: _Cursor) -> Union[int, str]:
     )
 
 
-def _parse_int_literal(cur: _Cursor) -> int:
-    tok = cur.next()
-    if tok.kind != "NUMBER":
-        raise SQLSyntaxError(
-            f"Range bounds must be integers, got {tok.value!r}"
+def format_where_expr(expr: Optional[WhereExpr]) -> str:
+    """Pretty-print a WHERE tree for EXPLAIN Condition lines."""
+    if expr is None:
+        return "(none)"
+    if isinstance(expr, EqualWhere):
+        return _format_equal(expr)
+    if isinstance(expr, CompareWhere):
+        return _format_compare(expr)
+    if isinstance(expr, RangeWhere):
+        return (
+            f"{expr.column} >= {expr.low} "
+            f"AND {expr.column} <= {expr.high}"
         )
-    assert isinstance(tok.value, int)
-    return tok.value
+    if isinstance(expr, AndWhere):
+        return " AND ".join(_format_equal(c) for c in expr.conditions)
+    if isinstance(expr, LikeWhere):
+        return f"{expr.column} LIKE '{expr.pattern}'"
+    if isinstance(expr, InWhere):
+        inner = ", ".join(_format_lit(v) for v in expr.values)
+        return f"{expr.column} IN ({inner})"
+    if isinstance(expr, BetweenWhere):
+        return (
+            f"{expr.column} BETWEEN {_format_lit(expr.low)} "
+            f"AND {_format_lit(expr.high)}"
+        )
+    if isinstance(expr, NotWhere):
+        inner = format_where_expr(expr.expr)
+        if isinstance(expr.expr, (BoolAnd, BoolOr)):
+            return f"NOT ({inner})"
+        return f"NOT {inner}"
+    if isinstance(expr, BoolAnd):
+        return (
+            f"{_fmt_child(expr.left, and_parent=True)} AND "
+            f"{_fmt_child(expr.right, and_parent=True)}"
+        )
+    if isinstance(expr, BoolOr):
+        return (
+            f"{_fmt_child(expr.left, or_parent=True)} OR "
+            f"{_fmt_child(expr.right, or_parent=True)}"
+        )
+    return str(expr)
+
+
+def _format_lit(value: Union[int, str]) -> str:
+    if isinstance(value, str):
+        return f"'{value}'"
+    return str(value)
+
+
+def _format_equal(cond: EqualWhere) -> str:
+    return f"{cond.column} = {_format_lit(cond.value)}"
+
+
+def _format_compare(cond: CompareWhere) -> str:
+    return f"{cond.column} {cond.op} {_format_lit(cond.value)}"
+
+
+def _fmt_child(
+    expr: WhereExpr,
+    *,
+    and_parent: bool = False,
+    or_parent: bool = False,
+) -> str:
+    text = format_where_expr(expr)
+    if or_parent and isinstance(expr, BoolAnd):
+        return text
+    if and_parent and isinstance(expr, BoolOr):
+        return f"({text})"
+    if or_parent and isinstance(expr, BoolOr):
+        return text
+    return text

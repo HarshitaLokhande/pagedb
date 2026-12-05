@@ -6,12 +6,14 @@ The Database owns the catalog and open trees; this module focuses on
 
 SELECT / UPDATE / DELETE go through the planner first.  The plan's
 access_method decides how we read rows, so EXPLAIN always matches
-what really runs.
+what really runs.  After every access-path fetch, the full WHERE
+expression (when present) is re-checked on each row.
 
 Secondary indexes (Day 19) are maintained here on INSERT / UPDATE /
 DELETE; CREATE INDEX / DROP INDEX are handled via Database callbacks.
 """
 
+import re
 from typing import Any, Optional, Union
 
 from pagedb_core.btree import BPlusTree
@@ -27,20 +29,29 @@ from pagedb_core.indexutil import (
     pk_from_index_key,
 )
 from pagedb_core.parser import (
+    AndWhere,
     Begin,
+    BetweenWhere,
+    BoolAnd,
+    BoolOr,
     Commit,
+    CompareWhere,
     CreateIndex,
     CreateTable,
     Delete,
     DropIndex,
     EqualWhere,
     Explain,
+    InWhere,
     Insert,
+    LikeWhere,
+    NotWhere,
     RangeWhere,
     Rollback,
     Select,
     Statement,
     Update,
+    WhereExpr,
 )
 from pagedb_core.planner import (
     FULL_TABLE_SCAN,
@@ -248,26 +259,62 @@ def _exec_explain(
     }
 
 
-def _exec_insert(
-    stmt: Insert,
-    tables: dict[str, TableInfo],
-    trees: dict[str, BPlusTree],
-    sync_root_cb,
-    indexes: dict[str, IndexInfo],
-    index_trees: dict[str, BPlusTree],
-) -> dict:
-    info = _get_table(tables, stmt.table)
-    tree = trees[stmt.table]
-    table_indexes = _indexes_on_table(indexes, stmt.table)
+def _normalize_insert_values(
+    info: TableInfo,
+    columns: Optional[list[str]],
+    values: list[Union[int, str]],
+) -> list[Union[int, str]]:
+    """
+    Map one VALUES tuple into schema column order.
 
-    if len(stmt.values) != len(info.columns):
+    With no column list, values must match the table width.
+    With a column list, it must be a permutation of every table column
+    (reordering only — there are no defaults / NULLs).
+    """
+    if columns is None:
+        if len(values) != len(info.columns):
+            raise ColumnCountError(
+                f"Table {info.name!r} has {len(info.columns)} columns, "
+                f"but INSERT gave {len(values)} values"
+            )
+        return list(values)
+
+    if len(columns) != len(values):
         raise ColumnCountError(
-            f"Table {info.name!r} has {len(info.columns)} columns, "
-            f"but INSERT gave {len(stmt.values)} values"
+            f"INSERT column list has {len(columns)} columns, "
+            f"but VALUES gave {len(values)} values"
+        )
+    if len(set(columns)) != len(columns):
+        raise SQLSyntaxError("INSERT column list has duplicate columns")
+    for col in columns:
+        if col not in info.col_names:
+            raise SQLSyntaxError(
+                f"Unknown column {col!r} in table {info.name!r}"
+            )
+    if set(columns) != set(info.col_names):
+        missing = [c for c in info.col_names if c not in columns]
+        raise SQLSyntaxError(
+            f"INSERT column list must include every column; "
+            f"missing {missing}"
         )
 
+    ordered: list[Union[int, str]] = [0] * len(info.columns)
+    name_to_i = {name: i for i, name in enumerate(info.col_names)}
+    for col, value in zip(columns, values):
+        ordered[name_to_i[col]] = value
+    return ordered
+
+
+def _insert_one_row(
+    info: TableInfo,
+    tree: BPlusTree,
+    values: list[Union[int, str]],
+    table_indexes: list[IndexInfo],
+    index_trees: dict[str, BPlusTree],
+    sync_root_cb,
+) -> None:
     # Type-check each value against the schema.
-    for (col_name, col_type), value in zip(info.columns, stmt.values):
+    for (col_name, col_type), value in zip(info.columns, values):
         if col_type == "INT" and not isinstance(value, int):
             raise SQLSyntaxError(
                 f"Column {col_name!r} is INT, got {value!r}"
@@ -277,7 +324,7 @@ def _exec_insert(
                 f"Column {col_name!r} is TEXT, got {value!r}"
             )
 
-    pk = stmt.values[0]
+    pk = values[0]
     assert isinstance(pk, int)
     _require_indexable_pk(pk, table_indexes)
 
@@ -292,19 +339,44 @@ def _exec_insert(
             old_val = _row_column_value(info, old_full, idx.column)
             _index_delete(idx, index_trees, old_val, pk)
 
-    payload = encode_row(info.non_key_types, list(stmt.values[1:]))
+    payload = encode_row(info.non_key_types, list(values[1:]))
     tree.insert(pk, payload)
     if not existed:
         info.row_count += 1
 
-    new_full = tuple(stmt.values)
+    new_full = tuple(values)
     for idx in table_indexes:
         new_val = _row_column_value(info, new_full, idx.column)
         _index_insert(idx, index_trees, new_val, pk)
 
-    sync_root_cb(stmt.table)
+    sync_root_cb(info.name)
 
-    return {"ok": True, "action": "insert", "table": stmt.table}
+
+def _exec_insert(
+    stmt: Insert,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    sync_root_cb,
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+) -> dict:
+    info = _get_table(tables, stmt.table)
+    tree = trees[stmt.table]
+    table_indexes = _indexes_on_table(indexes, stmt.table)
+
+    rows = stmt.rows if stmt.rows else [stmt.values]
+    for raw in rows:
+        ordered = _normalize_insert_values(info, stmt.columns, raw)
+        _insert_one_row(
+            info, tree, ordered, table_indexes, index_trees, sync_root_cb
+        )
+
+    return {
+        "ok": True,
+        "action": "insert",
+        "table": stmt.table,
+        "rowcount": len(rows),
+    }
 
 
 def _exec_select(
@@ -345,6 +417,8 @@ def _exec_select(
     rows = [_decode_full_row(info, k, v) for k, v in pairs]
 
     # ORDER BY: PK uses leaf order (reverse for DESC); others SORT.
+    # Sort/limit use full rows before projection so ORDER BY can use
+    # columns that are not in the SELECT list.
     if plan.order_by is not None:
         if plan.needs_sort:
             col_index = info.col_names.index(plan.order_by.column)
@@ -357,7 +431,16 @@ def _exec_select(
     if plan.limit is not None:
         rows = rows[: plan.limit]
 
-    return {"columns": info.col_names, "rows": rows}
+    if stmt.select_list is None:
+        return {"columns": info.col_names, "rows": rows}
+
+    out_cols: list[str] = []
+    indices: list[int] = []
+    for col, alias in stmt.select_list:
+        indices.append(info.col_names.index(col))
+        out_cols.append(alias if alias is not None else col)
+    projected = [tuple(row[i] for i in indices) for row in rows]
+    return {"columns": out_cols, "rows": projected}
 
 
 def _aggregate_column_label(plan: Plan) -> str:
@@ -542,18 +625,129 @@ def _row_matches_filters(
     return True
 
 
-def _apply_residual_filters(
+def like_match(value: str, pattern: str) -> bool:
+    """LIKE with % (any run) and _ (one char); no escape syntax."""
+    parts: list[str] = []
+    for ch in pattern:
+        if ch == "%":
+            parts.append(".*")
+        elif ch == "_":
+            parts.append(".")
+        else:
+            parts.append(re.escape(ch))
+    return re.fullmatch("".join(parts), value) is not None
+
+
+def eval_where(
+    expr: Optional[WhereExpr],
+    col_names: list[str],
+    row: tuple,
+) -> bool:
+    """
+    Evaluate a WHERE expression against one decoded row.
+
+    Comparisons are NULL-free (pagedb has no NULLs): INT and TEXT use
+    normal Python == / != / ordered compares.  LIKE is TEXT-only.
+    """
+    if expr is None:
+        return True
+
+    if isinstance(expr, EqualWhere):
+        return row[col_names.index(expr.column)] == expr.value
+
+    if isinstance(expr, CompareWhere):
+        left = row[col_names.index(expr.column)]
+        right = expr.value
+        if expr.op == "=":
+            return left == right
+        if expr.op in ("!=", "<>"):
+            return left != right
+        if expr.op == "<":
+            return left < right
+        if expr.op == "<=":
+            return left <= right
+        if expr.op == ">":
+            return left > right
+        if expr.op == ">=":
+            return left >= right
+        raise SQLSyntaxError(f"Unknown comparison operator {expr.op!r}")
+
+    if isinstance(expr, RangeWhere):
+        val = row[col_names.index(expr.column)]
+        return expr.low <= val <= expr.high
+
+    if isinstance(expr, AndWhere):
+        return all(
+            eval_where(c, col_names, row) for c in expr.conditions
+        )
+
+    if isinstance(expr, LikeWhere):
+        val = row[col_names.index(expr.column)]
+        if not isinstance(val, str):
+            raise SQLSyntaxError(
+                f"LIKE requires a TEXT column, got non-TEXT for "
+                f"{expr.column!r}"
+            )
+        return like_match(val, expr.pattern)
+
+    if isinstance(expr, InWhere):
+        return row[col_names.index(expr.column)] in expr.values
+
+    if isinstance(expr, BetweenWhere):
+        val = row[col_names.index(expr.column)]
+        return expr.low <= val <= expr.high
+
+    if isinstance(expr, NotWhere):
+        return not eval_where(expr.expr, col_names, row)
+
+    if isinstance(expr, BoolAnd):
+        return eval_where(expr.left, col_names, row) and eval_where(
+            expr.right, col_names, row
+        )
+
+    if isinstance(expr, BoolOr):
+        return eval_where(expr.left, col_names, row) or eval_where(
+            expr.right, col_names, row
+        )
+
+    raise SQLSyntaxError(
+        f"Unknown WHERE expression type: {type(expr).__name__}"
+    )
+
+
+def _apply_where_filter(
     info: TableInfo,
     pairs: list[tuple[int, bytes]],
-    filters: list[EqualWhere],
+    plan: Plan,
 ) -> list[tuple[int, bytes]]:
-    if not filters:
+    """
+    Re-check the full WHERE (or legacy residual equalities) on fetched rows.
+
+    Access methods may over-fetch (index hash collisions, PK point plus
+    extra AND terms, full scans).  The filter is the source of truth.
+    """
+    if plan.where_filter is not None:
+        matched: list[tuple[int, bytes]] = []
+        for k, v in pairs:
+            row = _decode_full_row(info, k, v)
+            if eval_where(plan.where_filter, info.col_names, row):
+                matched.append((k, v))
+        return matched
+
+    if not plan.filters and plan.condition is None:
         return pairs
-    matched: list[tuple[int, bytes]] = []
+
+    # Legacy path: equality condition + residual EqualWhere filters.
+    matched = []
     for k, v in pairs:
         row = _decode_full_row(info, k, v)
-        if _row_matches_filters(info, row, filters):
-            matched.append((k, v))
+        if isinstance(plan.condition, EqualWhere):
+            col_index = info.col_names.index(plan.condition.column)
+            if row[col_index] != plan.condition.value:
+                continue
+        if not _row_matches_filters(info, row, plan.filters):
+            continue
+        matched.append((k, v))
     return matched
 
 
@@ -569,7 +763,7 @@ def _fetch_pairs(
 
     Maps PK_POINT_LOOKUP / PK_RANGE_SCAN / INDEX_LOOKUP / FULL_TABLE_SCAN
     onto BPlusTree.search / range_scan / secondary index lookup, then
-    applies residual AND filters.  INDEX_LOOKUP always re-checks the
+    re-checks the full WHERE filter.  INDEX_LOOKUP also re-checks the
     real column value so hash collisions never return wrong rows.
     """
     if indexes is None:
@@ -585,12 +779,12 @@ def _fetch_pairs(
             pairs: list[tuple[int, bytes]] = []
         else:
             pairs = [(plan.condition.value, raw)]
-        return _apply_residual_filters(info, pairs, plan.filters)
+        return _apply_where_filter(info, pairs, plan)
 
     if plan.access_method == PK_RANGE_SCAN:
         assert isinstance(plan.condition, RangeWhere)
         pairs = tree.range_scan(plan.condition.low, plan.condition.high)
-        return _apply_residual_filters(info, pairs, plan.filters)
+        return _apply_where_filter(info, pairs, plan)
 
     if plan.access_method == INDEX_LOOKUP:
         assert isinstance(plan.condition, EqualWhere)
@@ -615,27 +809,11 @@ def _fetch_pairs(
             if row[col_index] != plan.condition.value:
                 continue
             pairs.append((pk, raw))
-        return _apply_residual_filters(info, pairs, plan.filters)
+        return _apply_where_filter(info, pairs, plan)
 
     if plan.access_method == FULL_TABLE_SCAN:
         pairs = tree.range_scan(-(2**63), 2**63 - 1)
-        # Optional non-key equality filter (condition may be None).
-        if plan.condition is None:
-            return _apply_residual_filters(info, pairs, plan.filters)
-        if isinstance(plan.condition, EqualWhere):
-            col_index = info.col_names.index(plan.condition.column)
-            matched = []
-            for k, v in pairs:
-                row = _decode_full_row(info, k, v)
-                if row[col_index] != plan.condition.value:
-                    continue
-                if not _row_matches_filters(info, row, plan.filters):
-                    continue
-                matched.append((k, v))
-            return matched
-        raise SQLSyntaxError(
-            "FULL_TABLE_SCAN filter only supports equality conditions"
-        )
+        return _apply_where_filter(info, pairs, plan)
 
     raise SQLSyntaxError(f"Unknown access method: {plan.access_method!r}")
 

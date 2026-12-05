@@ -69,9 +69,14 @@ class TestParser(unittest.TestCase):
         with self.assertRaises(SQLSyntaxError):
             parse(tokenize("CREATE users (id INT)"))
 
+    def test_select_column_list_parses(self):
+        stmt = parse(tokenize("SELECT name FROM users"))
+        self.assertIsInstance(stmt, Select)
+        self.assertEqual(stmt.select_list, [("name", None)])
+
     def test_bad_select_raises(self):
         with self.assertRaises(SQLSyntaxError):
-            parse(tokenize("SELECT name FROM users"))
+            parse(tokenize("SELECT FROM users"))
 
     def test_trailing_junk_raises(self):
         with self.assertRaises(SQLSyntaxError):

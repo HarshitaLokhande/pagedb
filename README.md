@@ -15,8 +15,13 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
   bytes (tiny rows pack denser than the old fixed-slot layout)
 - **SQL** — `CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`,
   `CREATE INDEX` / `DROP INDEX`, `BEGIN` / `COMMIT` / `ROLLBACK`, `EXPLAIN`
-- **SELECT extras** — `ORDER BY` (ASC/DESC), `LIMIT`, aggregates
-  (`COUNT(*)`, `MIN`, `MAX`)
+- **SELECT extras** — column lists and `AS` aliases, `ORDER BY` (ASC/DESC),
+  `LIMIT`, aggregates (`COUNT(*)`, `MIN`, `MAX`)
+- **INSERT extras** — optional column list (reorder), multi-row `VALUES`
+  (atomic: all rows or none, including in autocommit)
+- **WHERE expressions** — `= != <> < <= > >=`, `AND` / `OR` / `NOT`,
+  parentheses, `IN`, `BETWEEN`, `LIKE` (`%` / `_` on TEXT); same WHERE
+  for `SELECT` / `UPDATE` / `DELETE`
 - **Secondary indexes** — hash+PK packed keys in a separate B+ tree per
   indexed column; equality `INDEX_LOOKUP` with collision re-check
 - **WAL** — log pages before writing the main file; redo on open; one
@@ -25,7 +30,8 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
   outside a transaction; dirty-page cap
 - **Planner / EXPLAIN** — rule-based access paths (`PK_POINT_LOOKUP`,
   `PK_RANGE_SCAN`, `INDEX_LOOKUP`, `FULL_TABLE_SCAN`, plus aggregate
-  shortcuts); same plan object for EXPLAIN and execute
+  shortcuts); keeps PK/index paths when a top-level `AND` allows it;
+  same plan object for EXPLAIN and execute
 - **File lock** — companion `*.db-lock` so only one process opens a given
   database; in-process registry + per-`Database` thread lock
 - **CLI** — interactive SQL shell (`python -m pagedb_core.cli`)
@@ -71,8 +77,8 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 |-------|------|
 | **CLI** | Interactive SQL shell |
 | **Web UI** | Single-page Flask UI: run SQL, show results / EXPLAIN, draw the B+ tree as SVG, theme picker |
-| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `CREATE INDEX` / `DROP INDEX` / `INSERT` / `SELECT` (with `ORDER BY` / `LIMIT` / aggregates) / `DELETE` / `UPDATE` / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
-| **Planner** | Rule-based access path; powers `EXPLAIN` and the executor |
+| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `CREATE INDEX` / `DROP INDEX` / `INSERT` (column list / multi-row) / `SELECT` (columns / aliases / `ORDER BY` / `LIMIT` / aggregates) / `DELETE` / `UPDATE` / full `WHERE` / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Planner** | Rule-based access path (PK / index when a top-level AND allows it); powers `EXPLAIN` and the executor |
 | **Secondary indexes** | Hash+PK packed keys in a separate B+ tree per indexed column; equality `INDEX_LOOKUP` with collision re-check (PK must fit in 31 bits) |
 | **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge |
 | **Pager** | Fixed-size pages, cache, allocate; shared free-list reuse; defers main-file writes inside a transaction |
@@ -111,23 +117,21 @@ pagedb> CREATE TABLE users (id INT, name TEXT);
 Created table users.
 pagedb> BEGIN;
 Transaction started.
-pagedb> INSERT INTO users VALUES (1, 'Alice');
-Inserted 1 row into users.
-pagedb> INSERT INTO users VALUES (2, 'Bob');
-Inserted 1 row into users.
+pagedb> INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');
+Inserted 2 rows into users.
 pagedb> COMMIT;
 Transaction committed.
-pagedb> SELECT * FROM users;
+pagedb> SELECT name AS n, id FROM users WHERE id = 2;
+n   | id
+----+---
+Bob | 2
+1 row
+pagedb> SELECT * FROM users WHERE name LIKE 'A%' OR id BETWEEN 2 AND 2;
 id | name
 ---+-----
 1  | Alice
 2  | Bob
 2 rows
-pagedb> SELECT * FROM users WHERE id = 2;
-id | name
----+-----
-2  | Bob
-1 row
 pagedb> CREATE INDEX idx_name ON users (name);
 OK.
 pagedb> EXPLAIN SELECT * FROM users WHERE name = 'Bob';
@@ -290,12 +294,17 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
 - **No JOINs, GROUP BY, SUM/AVG, or nested queries** — the SQL surface is
   intentionally small (`COUNT(*)` / `MIN` / `MAX` only for aggregates).
-- **Rule-based planner only** — no cost model. Secondary indexes support
-  **equality only** (`WHERE indexed_col = value` → `INDEX_LOOKUP`); ranges
-  still need the primary key. Index estimates use a fixed fraction of
+- **Rule-based planner only** — no cost model. Top-level `AND` can still
+  pick `PK_POINT_LOOKUP` / `PK_RANGE_SCAN` / `INDEX_LOOKUP`; `OR` / `NOT`
+  at the top force a full scan with the whole predicate as a filter. The
+  executor always re-checks the full `WHERE`. Secondary indexes support
+  **equality only** for the access path; PK ranges come from
+  `< <= > >= BETWEEN`. Index estimates use a fixed fraction of
   `row_count`. Range estimates are the inclusive key window
   (`high - low + 1`), not a histogram of actual matches. When a table has a
   secondary index, primary keys must fit in **31 bits** (`0 .. 2**31-1`).
+- **No NULLs / defaults** — comparisons are NULL-free; an INSERT column
+  list must name every table column (reorder only).
 - **Variable-length values, 1,000-byte cap** — leaf pages pack records with a
   slot directory (key + offset + length) and payloads growing from the end of
   the page. Values may be any length up to `MAX_VALUE_SIZE` (1,000 bytes);

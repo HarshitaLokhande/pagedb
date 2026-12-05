@@ -92,7 +92,9 @@ def format_result(result: dict[str, Any]) -> str:
     if action == "create_table":
         return f"Created table {table}."
     if action == "insert":
-        return f"Inserted 1 row into {table}."
+        n = int(result.get("rowcount", 1))
+        unit = "row" if n == 1 else "rows"
+        return f"Inserted {n} {unit} into {table}."
     if action == "delete":
         n = int(result.get("rowcount", 0))
         return f"{n} row deleted" if n == 1 else f"{n} rows deleted"

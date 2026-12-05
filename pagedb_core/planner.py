@@ -5,7 +5,7 @@ This is a *rule-based* planner (no cost model).  It looks at the WHERE
 clause, the table's primary key, and any secondary indexes, then picks one of:
 
     PK_POINT_LOOKUP   — WHERE pk = value          (B+ tree search)
-    PK_RANGE_SCAN     — WHERE pk >= lo AND pk <= hi (B+ tree range)
+    PK_RANGE_SCAN     — WHERE pk in an INT range  (B+ tree range)
     INDEX_LOOKUP      — WHERE indexed_col = value (secondary index)
     FULL_TABLE_SCAN   — no WHERE, or a non-key / non-indexed filter
     ROW_COUNT         — COUNT(*) with no WHERE    (catalog row_count)
@@ -13,8 +13,9 @@ clause, the table's primary key, and any secondary indexes, then picks one of:
     PK_LAST           — MAX(pk) with no WHERE     (rightmost leaf entry)
 
 Priority: a primary-key equality always wins over a secondary index.
-When WHERE has several AND equalities, one condition drives the access
-path and the rest become residual filters applied after the fetch.
+When WHERE is a top-level AND (or legacy AndWhere) containing an
+indexable predicate, that predicate drives the access path.  The
+executor always re-checks the *full* WHERE on every fetched row.
 
 ORDER BY on the primary key needs no sort (B+ tree leaf order; reverse
 for DESC).  ORDER BY on any other column needs a SORT step.
@@ -30,13 +31,22 @@ from pagedb_core.errors import SQLSyntaxError, UnknownTableError
 from pagedb_core.parser import (
     Aggregate,
     AndWhere,
+    BetweenWhere,
+    BoolAnd,
+    BoolOr,
+    CompareWhere,
     Delete,
     EqualWhere,
+    InWhere,
+    LikeWhere,
+    NotWhere,
     OrderBy,
     RangeWhere,
     Select,
     Update,
     WhereClause,
+    WhereExpr,
+    format_where_expr,
 )
 
 # TableInfo / IndexInfo live in executor.py; we only need a few fields
@@ -54,6 +64,10 @@ PK_LAST = "PK_LAST"
 # Statements the planner knows how to plan.
 Plannable = Union[Select, Update, Delete]
 
+# INT bounds used when a PK range is open on one side.
+_PK_MIN = -(2**63)
+_PK_MAX = 2**63 - 1
+
 
 @dataclass
 class Plan:
@@ -62,7 +76,9 @@ class Plan:
 
     estimated_rows is a *hint* for EXPLAIN, not a guarantee:
       - point lookup  -> 1
-      - PK range      -> high - low + 1  (width of the key window)
+      - PK range      -> high - low + 1 when both bounds are real;
+        open-ended ranges (sentinel min/max) use row_count // 2;
+        always clamped to [0, row_count]
       - index lookup  -> max(1, row_count // 10) when the table is
         non-empty (fixed fraction; we do not yet track distinct hash
         buckets / distinct values per index)
@@ -70,8 +86,12 @@ class Plan:
       - aggregates / shortcuts -> 1
       - with LIMIT    -> min(estimate, limit)
 
-    filters holds residual equality predicates that the access method
-    does not consume (AND companions after INDEX_LOOKUP / PK lookup).
+    Roughness: estimates ignore selectivity of residual filters, OR
+    branches, LIKE/IN, and missing keys inside a PK range window.
+
+    filters holds residual equality predicates for legacy AndWhere
+    plans (kept for older tests / EXPLAIN).  where_filter is the full
+    original WHERE; the executor re-evaluates it on every fetched row.
     """
 
     access_method: str
@@ -84,6 +104,7 @@ class Plan:
     aggregate: Optional[Aggregate] = None
     index_name: Optional[str] = None
     filters: list[EqualWhere] = field(default_factory=list)
+    where_filter: Optional[WhereExpr] = None
 
 
 def plan_statement(
@@ -118,6 +139,14 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
     info = tables.get(stmt.table)
     if info is None:
         raise UnknownTableError(f"Unknown table: {stmt.table!r}")
+
+    # Validate projection columns early.
+    if stmt.select_list is not None:
+        for col, _alias in stmt.select_list:
+            if col not in info.col_names:
+                raise SQLSyntaxError(
+                    f"Unknown column {col!r} in table {info.name!r}"
+                )
 
     # Validate ORDER BY column early (clear error before access path).
     needs_sort = False
@@ -185,7 +214,7 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
         base.estimated_rows = 1
         return _with_select_extras(base, stmt, needs_sort)
 
-    # Plain SELECT * (optional WHERE / ORDER BY / LIMIT).
+    # Plain SELECT * / columns (optional WHERE / ORDER BY / LIMIT).
     base = _plan_for(stmt.table, stmt.where, tables, indexes)
     return _with_select_extras(base, stmt, needs_sort)
 
@@ -219,18 +248,282 @@ def _plan_for(
             table=table_name,
             condition=None,
             estimated_rows=info.row_count,
+            where_filter=None,
         )
 
+    _validate_where_columns(info, where)
+
     if isinstance(where, EqualWhere):
-        return _plan_equalities(info, [where], indexes)
+        return _plan_equalities(info, [where], indexes, where)
 
     if isinstance(where, AndWhere):
-        return _plan_equalities(info, where.conditions, indexes)
+        return _plan_equalities(info, where.conditions, indexes, where)
 
     if isinstance(where, RangeWhere):
-        return _plan_range(info, where)
+        return _finish_range(info, where, where)
 
-    raise SQLSyntaxError("Unknown WHERE clause type")
+    # General expression: look at top-level AND conjuncts only.
+    conjuncts = _top_level_conjuncts(where)
+    if conjuncts is None:
+        # OR / NOT at the top → cannot push an access predicate safely.
+        return Plan(
+            access_method=FULL_TABLE_SCAN,
+            table=info.name,
+            condition=None,
+            estimated_rows=info.row_count,
+            where_filter=where,
+        )
+
+    # 1) PK equality among top-level AND parts.
+    for part in conjuncts:
+        eq = _equal_on(part, info.pk_name)
+        if eq is not None:
+            if not isinstance(eq.value, int):
+                raise SQLSyntaxError(
+                    f"Primary key {info.pk_name!r} comparisons need an INT"
+                )
+            residual = [
+                c
+                for c in conjuncts
+                if not (
+                    isinstance(c, EqualWhere)
+                    and c.column == eq.column
+                    and c.value == eq.value
+                )
+                and not (
+                    isinstance(c, CompareWhere)
+                    and c.op == "="
+                    and c.column == eq.column
+                    and c.value == eq.value
+                )
+            ]
+            # Legacy residual filters when every leftover is equality.
+            filters = _residual_equals(residual)
+            return Plan(
+                access_method=PK_POINT_LOOKUP,
+                table=info.name,
+                condition=eq,
+                estimated_rows=1,
+                filters=filters if filters is not None else [],
+                where_filter=where,
+            )
+
+    # 2) PK range from comparisons / BETWEEN on the PK.
+    pk_range = _extract_pk_range(info.pk_name, conjuncts)
+    if pk_range is not None:
+        return _finish_range(info, pk_range, where)
+
+    # 3) Secondary index equality among top-level AND parts.
+    for part in conjuncts:
+        for col in info.col_names:
+            if col == info.pk_name:
+                continue
+            eq = _equal_on(part, col)
+            if eq is None:
+                continue
+            idx = _find_index_on_column(indexes, info.name, col)
+            if idx is None:
+                continue
+            return Plan(
+                access_method=INDEX_LOOKUP,
+                table=info.name,
+                condition=eq,
+                estimated_rows=_estimate_index_rows(info),
+                index_name=idx.name,
+                filters=[],
+                where_filter=where,
+            )
+
+    # 4) Full scan; keep a simple equality as condition when possible.
+    condition: Optional[EqualWhere] = None
+    filters: list[EqualWhere] = []
+    if isinstance(where, EqualWhere):
+        condition = where
+    elif isinstance(where, AndWhere):
+        condition = where.conditions[0]
+        filters = list(where.conditions[1:])
+    else:
+        for part in conjuncts:
+            eq = _as_equal(part)
+            if eq is not None:
+                condition = eq
+                break
+
+    return Plan(
+        access_method=FULL_TABLE_SCAN,
+        table=info.name,
+        condition=condition,
+        estimated_rows=info.row_count,
+        filters=filters,
+        where_filter=where,
+    )
+
+
+def _finish_range(
+    info, where_range: RangeWhere, full_where: WhereExpr
+) -> Plan:
+    if where_range.column != info.pk_name:
+        # Non-PK range cannot use the leaf order — full scan + filter.
+        return Plan(
+            access_method=FULL_TABLE_SCAN,
+            table=info.name,
+            condition=None,
+            estimated_rows=info.row_count,
+            where_filter=full_where,
+        )
+
+    # Open-ended PK ranges fill the missing side with sentinel
+    # _PK_MIN / _PK_MAX so the executor can scan.  Those sentinels are
+    # not real keys — never compute width from them (that yields a
+    # near-2^63 nonsense estimate).  Without histograms, guess half
+    # the table for a one-sided predicate.
+    open_ended = (
+        where_range.low == _PK_MIN or where_range.high == _PK_MAX
+    )
+    if open_ended:
+        estimate = info.row_count // 2
+    else:
+        estimate = where_range.high - where_range.low + 1
+
+    # Always stay within [0, row_count] (empty table, inverted window,
+    # or key window wider than the table).
+    estimate = max(0, min(estimate, info.row_count))
+
+    return Plan(
+        access_method=PK_RANGE_SCAN,
+        table=info.name,
+        condition=where_range,
+        estimated_rows=estimate,
+        where_filter=full_where,
+    )
+
+
+def _validate_where_columns(info, expr: WhereExpr) -> None:
+    for col in _where_columns(expr):
+        if col not in info.col_names:
+            raise SQLSyntaxError(
+                f"Unknown column {col!r} in table {info.name!r}"
+            )
+
+
+def _where_columns(expr: WhereExpr) -> list[str]:
+    if isinstance(expr, (EqualWhere, CompareWhere, LikeWhere)):
+        return [expr.column]
+    if isinstance(expr, (InWhere, BetweenWhere, RangeWhere)):
+        return [expr.column]
+    if isinstance(expr, AndWhere):
+        cols: list[str] = []
+        for c in expr.conditions:
+            cols.extend(_where_columns(c))
+        return cols
+    if isinstance(expr, NotWhere):
+        return _where_columns(expr.expr)
+    if isinstance(expr, (BoolAnd, BoolOr)):
+        return _where_columns(expr.left) + _where_columns(expr.right)
+    return []
+
+
+def _top_level_conjuncts(expr: WhereExpr) -> Optional[list[WhereExpr]]:
+    """
+    Return AND-flattened predicates when `expr` is a pure AND tree.
+
+    Returns None if OR / NOT appears at this top level (those force a
+    full scan for access-path selection; the filter still runs later).
+    """
+    if isinstance(expr, NotWhere) or isinstance(expr, BoolOr):
+        return None
+    if isinstance(expr, AndWhere):
+        return list(expr.conditions)
+    if isinstance(expr, BoolAnd):
+        left = _top_level_conjuncts(expr.left)
+        right = _top_level_conjuncts(expr.right)
+        if left is None or right is None:
+            return None
+        return left + right
+    # Leaf predicate.
+    return [expr]
+
+
+def _as_equal(expr: WhereExpr) -> Optional[EqualWhere]:
+    if isinstance(expr, EqualWhere):
+        return expr
+    if isinstance(expr, CompareWhere) and expr.op == "=":
+        return EqualWhere(column=expr.column, value=expr.value)
+    return None
+
+
+def _equal_on(expr: WhereExpr, column: str) -> Optional[EqualWhere]:
+    eq = _as_equal(expr)
+    if eq is not None and eq.column == column:
+        return eq
+    return None
+
+
+def _residual_equals(
+    parts: list[WhereExpr],
+) -> Optional[list[EqualWhere]]:
+    out: list[EqualWhere] = []
+    for p in parts:
+        eq = _as_equal(p)
+        if eq is None:
+            return None
+        out.append(eq)
+    return out
+
+
+def _extract_pk_range(
+    pk_name: str, conjuncts: list[WhereExpr]
+) -> Optional[RangeWhere]:
+    """
+    Build an inclusive INT RangeWhere from PK comparisons / BETWEEN
+    among top-level AND conjuncts.  Needs at least one bound.
+    """
+    low = _PK_MIN
+    high = _PK_MAX
+    saw = False
+
+    for part in conjuncts:
+        if isinstance(part, BetweenWhere) and part.column == pk_name:
+            if not isinstance(part.low, int) or not isinstance(
+                part.high, int
+            ):
+                raise SQLSyntaxError(
+                    f"Primary key {pk_name!r} BETWEEN bounds need INT"
+                )
+            low = max(low, part.low)
+            high = min(high, part.high)
+            saw = True
+            continue
+
+        if isinstance(part, RangeWhere) and part.column == pk_name:
+            low = max(low, part.low)
+            high = min(high, part.high)
+            saw = True
+            continue
+
+        if isinstance(part, CompareWhere) and part.column == pk_name:
+            if not isinstance(part.value, int):
+                raise SQLSyntaxError(
+                    f"Primary key {pk_name!r} comparisons need an INT"
+                )
+            v = part.value
+            if part.op == ">=":
+                low = max(low, v)
+            elif part.op == ">":
+                low = max(low, v + 1)
+            elif part.op == "<=":
+                high = min(high, v)
+            elif part.op == "<":
+                high = min(high, v - 1)
+            else:
+                # != / <> are not range bounds.
+                continue
+            saw = True
+            continue
+
+    if not saw:
+        return None
+    return RangeWhere(column=pk_name, low=low, high=high)
 
 
 def _find_index_on_column(
@@ -259,7 +552,10 @@ def _estimate_index_rows(info) -> int:
 
 
 def _plan_equalities(
-    info, conditions: list[EqualWhere], indexes: dict
+    info,
+    conditions: list[EqualWhere],
+    indexes: dict,
+    full_where: WhereExpr,
 ) -> Plan:
     """
     Plan one or more AND-ed equality predicates.
@@ -287,6 +583,7 @@ def _plan_equalities(
                 condition=cond,
                 estimated_rows=1,
                 filters=list(residual),
+                where_filter=full_where,
             )
 
     # 2) Secondary index on any equality column.
@@ -301,6 +598,7 @@ def _plan_equalities(
                 estimated_rows=_estimate_index_rows(info),
                 index_name=idx.name,
                 filters=list(residual),
+                where_filter=full_where,
             )
 
     # 3) No useful index — full scan; first predicate is the scan filter.
@@ -310,26 +608,7 @@ def _plan_equalities(
         condition=conditions[0],
         estimated_rows=info.row_count,
         filters=list(conditions[1:]),
-    )
-
-
-def _plan_range(info, where: RangeWhere) -> Plan:
-    # Ranges only work on the primary key (B+ tree is ordered by key).
-    if where.column != info.pk_name:
-        raise SQLSyntaxError(
-            f"Range queries must use the primary key column "
-            f"{info.pk_name!r}, got {where.column!r}"
-        )
-    # Estimate = width of the inclusive integer window (may overshoot
-    # if many keys in the range are missing).
-    width = where.high - where.low + 1
-    if width < 0:
-        width = 0
-    return Plan(
-        access_method=PK_RANGE_SCAN,
-        table=info.name,
-        condition=where,
-        estimated_rows=width,
+        where_filter=full_where,
     )
 
 
@@ -342,8 +621,19 @@ def _format_one_equal(cond: EqualWhere) -> str:
 def format_condition(
     condition: Optional[Union[EqualWhere, RangeWhere]],
     filters: Optional[list[EqualWhere]] = None,
+    where_filter: Optional[WhereExpr] = None,
 ) -> str:
     """Turn a WHERE object (+ residual filters) into EXPLAIN Condition text."""
+    # Prefer the full original expression when present — matches what
+    # the executor re-checks, and covers OR / LIKE / IN / BETWEEN.
+    if where_filter is not None:
+        # For legacy EqualWhere / RangeWhere / AndWhere, keep the classic
+        # wording (tests assert exact Condition lines).
+        if isinstance(where_filter, (EqualWhere, RangeWhere, AndWhere)):
+            pass  # fall through to classic formatting below
+        else:
+            return format_where_expr(where_filter)
+
     if condition is None:
         base = "(none)"
     elif isinstance(condition, EqualWhere):
@@ -361,6 +651,14 @@ def format_condition(
         if base == "(none)":
             return extras
         return f"{base} AND {extras}"
+
+    if where_filter is not None and isinstance(where_filter, AndWhere):
+        return format_where_expr(where_filter)
+    if where_filter is not None and isinstance(
+        where_filter, (EqualWhere, RangeWhere)
+    ):
+        return format_where_expr(where_filter)
+
     return base
 
 
@@ -391,7 +689,7 @@ def format_plan_lines(plan: Plan) -> list[str]:
 
     lines = [
         plan_line,
-        f"Condition: {format_condition(plan.condition, plan.filters)}",
+        f"Condition: {format_condition(plan.condition, plan.filters, plan.where_filter)}",
     ]
 
     if plan.aggregate is not None:
@@ -415,5 +713,8 @@ def format_plan_lines(plan: Plan) -> list[str]:
     if plan.limit is not None:
         lines.append(f"Limit: {plan.limit}")
 
+    # Rough estimate — see Plan docstring for how each access method
+    # is scored (fixed fractions / window width; ignores residual
+    # selectivity).
     lines.append(f"Estimated rows: ~{plan.estimated_rows}")
     return lines
