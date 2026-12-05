@@ -648,6 +648,46 @@ class BPlusTree:
         return results
 
     # ------------------------------------------------------------------
+    # Public API: first_entry / last_entry (for MIN/MAX on the PK)
+    # ------------------------------------------------------------------
+
+    def first_entry(self) -> Optional[tuple[int, bytes]]:
+        """
+        Return the (key, value) with the smallest key, or None if empty.
+
+        Walks to the leftmost leaf and takes its first slot — O(height).
+        """
+        page_num = self.root
+        page = self.pager.read_page(page_num)
+        while not self._is_leaf(page):
+            _, children = self._internal_read_all(page)
+            page_num = children[0]
+            page = self.pager.read_page(page_num)
+
+        keys, values, _ = self._leaf_read_all(page)
+        if not keys:
+            return None
+        return (keys[0], values[0])
+
+    def last_entry(self) -> Optional[tuple[int, bytes]]:
+        """
+        Return the (key, value) with the largest key, or None if empty.
+
+        Walks to the rightmost leaf and takes its last slot — O(height).
+        """
+        page_num = self.root
+        page = self.pager.read_page(page_num)
+        while not self._is_leaf(page):
+            _, children = self._internal_read_all(page)
+            page_num = children[-1]
+            page = self.pager.read_page(page_num)
+
+        keys, values, _ = self._leaf_read_all(page)
+        if not keys:
+            return None
+        return (keys[-1], values[-1])
+
+    # ------------------------------------------------------------------
     # Public API: insert
     # ------------------------------------------------------------------
 

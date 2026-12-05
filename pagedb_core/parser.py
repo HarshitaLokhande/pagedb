@@ -8,6 +8,8 @@ Supported shapes (keywords already uppercased by the tokenizer):
     SELECT * FROM name
     SELECT * FROM name WHERE col = value
     SELECT * FROM name WHERE col >= a AND col <= b
+    SELECT * FROM name [WHERE ...] [ORDER BY col [ASC|DESC]] [LIMIT n]
+    SELECT COUNT(*) / MIN(col) / MAX(col) FROM name [WHERE ...]
     DELETE FROM name WHERE ...
     UPDATE name SET col = value [, ...] WHERE ...
     EXPLAIN <SELECT | UPDATE | DELETE statement>
@@ -54,9 +56,34 @@ class RangeWhere:
 
 
 @dataclass
+class OrderBy:
+    """ORDER BY column [ASC|DESC] — direction is always 'ASC' or 'DESC'."""
+
+    column: str
+    direction: str  # "ASC" | "DESC"
+
+
+@dataclass
+class Aggregate:
+    """
+    One aggregate in the SELECT list.
+
+    COUNT uses column=None (meaning COUNT(*)).
+    MIN / MAX use column=<col name>.
+    """
+
+    func: str  # "COUNT" | "MIN" | "MAX"
+    column: Optional[str]
+
+
+@dataclass
 class Select:
     table: str
     where: Optional[Union[EqualWhere, RangeWhere]]
+    # None means SELECT *; otherwise exactly one aggregate (no mixing).
+    aggregate: Optional[Aggregate] = None
+    order_by: Optional[OrderBy] = None
+    limit: Optional[int] = None
 
 
 @dataclass
@@ -306,7 +333,40 @@ def _parse_insert(cur: _Cursor) -> Insert:
 
 def _parse_select(cur: _Cursor) -> Select:
     cur.expect_keyword("SELECT")
-    cur.expect("STAR")  # only SELECT * for now
+
+    # Projection: either SELECT * or exactly one aggregate.
+    # Mixing aggregates with plain columns / * is refused with a clear error.
+    aggregate: Optional[Aggregate] = None
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value in (
+        "COUNT",
+        "MIN",
+        "MAX",
+    ):
+        aggregate = _parse_aggregate(cur)
+        # Refuse "SELECT COUNT(*), ..." / "SELECT MIN(x), y"
+        extra = cur.peek()
+        if extra is not None and extra.kind == "COMMA":
+            raise SQLSyntaxError(
+                "Cannot mix aggregates with plain columns "
+                "(only one of COUNT(*), MIN(col), or MAX(col))"
+            )
+    elif nxt is not None and nxt.kind == "STAR":
+        cur.expect("STAR")
+        # Refuse "SELECT *, COUNT(*)" style mixes after the star.
+        extra = cur.peek()
+        if extra is not None and extra.kind == "COMMA":
+            raise SQLSyntaxError(
+                "Cannot mix aggregates with plain columns "
+                "(use SELECT * or a single aggregate)"
+            )
+    else:
+        # Plain column lists are not supported; give a clear hint.
+        raise SQLSyntaxError(
+            "SELECT needs * or an aggregate "
+            "(COUNT(*), MIN(col), MAX(col))"
+        )
+
     cur.expect_keyword("FROM")
     table = cur.expect("IDENT").value
     assert isinstance(table, str)
@@ -316,7 +376,81 @@ def _parse_select(cur: _Cursor) -> Select:
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "WHERE":
         where = _parse_where(cur)
 
-    return Select(table=table, where=where)
+    order_by: Optional[OrderBy] = None
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "ORDER":
+        order_by = _parse_order_by(cur)
+
+    limit: Optional[int] = None
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "LIMIT":
+        limit = _parse_limit(cur)
+
+    # Aggregates return one row; ORDER BY is not meaningful here.
+    if aggregate is not None and order_by is not None:
+        raise SQLSyntaxError(
+            "ORDER BY cannot be used with aggregates"
+        )
+
+    return Select(
+        table=table,
+        where=where,
+        aggregate=aggregate,
+        order_by=order_by,
+        limit=limit,
+    )
+
+
+def _parse_aggregate(cur: _Cursor) -> Aggregate:
+    """Parse COUNT(*) | MIN(col) | MAX(col)."""
+    func_tok = cur.next()
+    assert func_tok.kind == "KEYWORD"
+    func = func_tok.value
+    cur.expect("LPAREN")
+
+    if func == "COUNT":
+        cur.expect("STAR")
+        cur.expect("RPAREN")
+        return Aggregate(func="COUNT", column=None)
+
+    # MIN / MAX need a column name.
+    col = cur.expect("IDENT").value
+    assert isinstance(col, str)
+    cur.expect("RPAREN")
+    return Aggregate(func=func, column=col)
+
+
+def _parse_order_by(cur: _Cursor) -> OrderBy:
+    cur.expect_keyword("ORDER")
+    cur.expect_keyword("BY")
+    col = cur.expect("IDENT").value
+    assert isinstance(col, str)
+
+    direction = "ASC"
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value in (
+        "ASC",
+        "DESC",
+    ):
+        direction = cur.next().value
+        assert isinstance(direction, str)
+
+    return OrderBy(column=col, direction=direction)
+
+
+def _parse_limit(cur: _Cursor) -> int:
+    cur.expect_keyword("LIMIT")
+    tok = cur.next()
+    if tok.kind != "NUMBER":
+        raise SQLSyntaxError(
+            f"LIMIT needs an integer, got {tok.value!r}"
+        )
+    assert isinstance(tok.value, int)
+    if tok.value < 0:
+        raise SQLSyntaxError(
+            f"LIMIT must be non-negative, got {tok.value}"
+        )
+    return tok.value
 
 
 def _parse_delete(cur: _Cursor) -> Delete:

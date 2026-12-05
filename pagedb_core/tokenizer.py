@@ -37,6 +37,14 @@ KEYWORDS = {
     "UPDATE",
     "SET",
     "EXPLAIN",
+    "ORDER",
+    "BY",
+    "ASC",
+    "DESC",
+    "LIMIT",
+    "COUNT",
+    "MIN",
+    "MAX",
 }
 
 

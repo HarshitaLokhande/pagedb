@@ -33,9 +33,12 @@ from pagedb_core.parser import (
 )
 from pagedb_core.planner import (
     FULL_TABLE_SCAN,
+    PK_FIRST,
+    PK_LAST,
     PK_POINT_LOOKUP,
     PK_RANGE_SCAN,
     Plan,
+    ROW_COUNT,
     format_plan_lines,
     plan_statement,
 )
@@ -188,9 +191,89 @@ def _exec_select(
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
     plan = plan_statement(stmt, tables)
+
+    # --- Aggregate shortcuts (no row scan) ---
+    if plan.access_method == ROW_COUNT:
+        return _aggregate_result(plan, [(info.row_count,)])
+
+    if plan.access_method == PK_FIRST:
+        entry = tree.first_entry()
+        if entry is None:
+            return _aggregate_result(plan, [])
+        return _aggregate_result(plan, [(entry[0],)])
+
+    if plan.access_method == PK_LAST:
+        entry = tree.last_entry()
+        if entry is None:
+            return _aggregate_result(plan, [])
+        return _aggregate_result(plan, [(entry[0],)])
+
+    # --- Fetch matching rows via the shared plan ---
     pairs = _fetch_pairs(plan, info, tree)
+
+    # Aggregates over a scanned set (COUNT / MIN / MAX with WHERE, or
+    # MIN/MAX on a non-key column).
+    if plan.aggregate is not None:
+        return _exec_aggregate_over_pairs(plan, info, pairs)
+
     rows = [_decode_full_row(info, k, v) for k, v in pairs]
+
+    # ORDER BY: PK uses leaf order (reverse for DESC); others SORT.
+    if plan.order_by is not None:
+        if plan.needs_sort:
+            col_index = info.col_names.index(plan.order_by.column)
+            reverse = plan.order_by.direction == "DESC"
+            rows.sort(key=lambda r: r[col_index], reverse=reverse)
+        elif plan.order_by.direction == "DESC":
+            # Already in ascending PK order from the B+ tree — flip it.
+            rows.reverse()
+
+    if plan.limit is not None:
+        rows = rows[: plan.limit]
+
     return {"columns": info.col_names, "rows": rows}
+
+
+def _aggregate_column_label(plan: Plan) -> str:
+    assert plan.aggregate is not None
+    if plan.aggregate.func == "COUNT":
+        return "COUNT(*)"
+    return f"{plan.aggregate.func}({plan.aggregate.column})"
+
+
+def _aggregate_result(plan: Plan, rows: list[tuple]) -> dict:
+    """One-column aggregate result; honor LIMIT 0 by returning no rows."""
+    if plan.limit is not None:
+        rows = rows[: plan.limit]
+    return {"columns": [_aggregate_column_label(plan)], "rows": rows}
+
+
+def _exec_aggregate_over_pairs(
+    plan: Plan,
+    info: TableInfo,
+    pairs: list[tuple[int, bytes]],
+) -> dict:
+    """Compute COUNT / MIN / MAX over already-fetched (key, value) pairs."""
+    assert plan.aggregate is not None
+    agg = plan.aggregate
+
+    if agg.func == "COUNT":
+        return _aggregate_result(plan, [(len(pairs),)])
+
+    if not pairs:
+        return _aggregate_result(plan, [])
+
+    assert agg.column is not None
+    col_index = info.col_names.index(agg.column)
+    values = [
+        _decode_full_row(info, k, v)[col_index] for k, v in pairs
+    ]
+    if agg.func == "MIN":
+        return _aggregate_result(plan, [(min(values),)])
+    if agg.func == "MAX":
+        return _aggregate_result(plan, [(max(values),)])
+
+    raise SQLSyntaxError(f"Unknown aggregate: {agg.func!r}")
 
 
 def _exec_delete(
