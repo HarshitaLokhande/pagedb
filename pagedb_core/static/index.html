@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pagedb</title>
+  <style>
+    :root {
+      --bg: #f3efe6;
+      --ink: #1c1a16;
+      --muted: #5c564c;
+      --line: #c9c0b0;
+      --panel: #fffdf8;
+      --accent: #2f5d50;
+      --accent-soft: #d7e6e0;
+      --warn: #8a3b12;
+      --leaf: #e8f0ec;
+      --internal: #f7f1e4;
+      --node-stroke: #3d3a34;
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      overflow-x: hidden;
+    }
+
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "Helvetica Neue", sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(ellipse at top left, #ebe4d4 0%, transparent 55%),
+        linear-gradient(165deg, #f7f3ea 0%, #e7e0d2 100%);
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    header {
+      padding: 1.25rem 1rem 0.5rem;
+    }
+
+    header h1 {
+      margin: 0;
+      font-size: clamp(1.35rem, 4vw, 1.75rem);
+      letter-spacing: 0.04em;
+      font-weight: 700;
+    }
+
+    header p {
+      margin: 0.35rem 0 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    main {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 1rem;
+      padding: 0.75rem 1rem 2rem;
+      width: 100%;
+      max-width: 1100px;
+    }
+
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      padding: 1rem;
+      min-width: 0;
+    }
+
+    section h2 {
+      margin: 0 0 0.75rem;
+      font-size: 0.85rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    #sql {
+      width: 100%;
+      min-height: 7rem;
+      resize: vertical;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 0.95rem;
+      padding: 0.75rem;
+      border: 1px solid var(--line);
+      background: #fff;
+      color: var(--ink);
+    }
+
+    .actions {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      margin-top: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      padding: 0.55rem 1.1rem;
+      font-size: 0.95rem;
+      cursor: pointer;
+      min-height: 40px;
+    }
+
+    button:hover { filter: brightness(1.08); }
+    button:active { filter: brightness(0.95); }
+
+    .hint {
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    #messages {
+      white-space: pre-wrap;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 0.9rem;
+      min-height: 2.5rem;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    #messages.error { color: var(--warn); }
+
+    #results-wrap {
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      max-width: 100%;
+    }
+
+    table.results {
+      border-collapse: collapse;
+      width: max-content;
+      min-width: 100%;
+      font-size: 0.92rem;
+    }
+
+    table.results th,
+    table.results td {
+      border: 1px solid var(--line);
+      padding: 0.4rem 0.6rem;
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    table.results th {
+      background: var(--accent-soft);
+      font-weight: 600;
+    }
+
+    .tree-controls {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      margin-bottom: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    .tree-controls label {
+      flex: 0 0 auto;
+    }
+
+    select {
+      font-size: 0.95rem;
+      padding: 0.35rem 0.5rem;
+      border: 1px solid var(--line);
+      background: #fff;
+      min-height: 40px;
+      max-width: 100%;
+    }
+
+    #tree-note {
+      color: var(--warn);
+      font-size: 0.9rem;
+      margin-bottom: 0.5rem;
+      min-height: 1.2em;
+      overflow-wrap: anywhere;
+    }
+
+    #tree-svg-wrap {
+      overflow-x: auto;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      max-width: 100%;
+      border: 1px dashed var(--line);
+      background:
+        repeating-linear-gradient(
+          0deg,
+          transparent,
+          transparent 19px,
+          rgba(0, 0, 0, 0.03) 20px
+        ),
+        repeating-linear-gradient(
+          90deg,
+          transparent,
+          transparent 19px,
+          rgba(0, 0, 0, 0.03) 20px
+        ),
+        #faf7f0;
+      min-height: 220px;
+    }
+
+    #tree-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      max-width: none;
+    }
+
+    #tree-svg text {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 11px;
+      fill: var(--ink);
+    }
+
+    #tree-svg .page-label {
+      font-size: 10px;
+      fill: var(--muted);
+    }
+
+    #tree-svg .node-box {
+      stroke: var(--node-stroke);
+      stroke-width: 1.25;
+    }
+
+    #tree-svg .node-box.leaf { fill: var(--leaf); }
+    #tree-svg .node-box.internal { fill: var(--internal); }
+
+    #tree-svg .edge,
+    #tree-svg .leaf-link {
+      fill: none;
+      stroke: var(--node-stroke);
+      stroke-width: 1.25;
+    }
+
+    #tree-svg .leaf-link {
+      stroke-dasharray: 4 3;
+      marker-end: url(#arrowhead);
+    }
+
+    /* Phone and up: Messages + Results stack; SQL/tree full width. */
+    @media (min-width: 720px) {
+      header {
+        padding-left: 1.5rem;
+        padding-right: 1.5rem;
+      }
+
+      main {
+        padding-left: 1.5rem;
+        padding-right: 1.5rem;
+      }
+    }
+
+    /* Wide: Messages | Results side by side; SQL and tree span both. */
+    @media (min-width: 900px) {
+      main {
+        grid-template-columns: 1fr 1fr;
+      }
+      #sql-panel { grid-column: 1 / -1; }
+      #tree-panel { grid-column: 1 / -1; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>pagedb</h1>
+    <p>Educational database engine — SQL plus a live B+ tree view.</p>
+  </header>
+
+  <main>
+    <section id="sql-panel">
+      <h2>SQL</h2>
+      <textarea id="sql" spellcheck="false"
+        placeholder="CREATE TABLE users (id INT, name TEXT);">CREATE TABLE users (id INT, name TEXT);</textarea>
+      <div class="actions">
+        <button type="button" id="run-btn">Run</button>
+        <span class="hint">Ctrl+Enter also runs · one statement at a time</span>
+      </div>
+    </section>
+
+    <section id="messages-panel">
+      <h2>Messages / EXPLAIN</h2>
+      <div id="messages"></div>
+    </section>
+
+    <section id="results-panel">
+      <h2>Results</h2>
+      <div id="results-wrap">
+        <table class="results" id="results">
+          <thead></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tree-panel">
+      <h2>B+ tree</h2>
+      <div class="tree-controls">
+        <label for="table-select">Table</label>
+        <select id="table-select"></select>
+        <button type="button" id="sample-btn">Load sample data</button>
+        <span class="hint">300 rows in one transaction</span>
+      </div>
+      <div id="tree-note"></div>
+      <div id="tree-svg-wrap">
+        <svg id="tree-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var MAX_NODES = 200;
+      var MIN_BOX_W = 72;
+      var MAX_BOX_W = 180;
+      var BOX_H = 46;
+      var BOX_PAD_X = 8;
+      var H_GAP = 24;
+      var V_GAP = 70;
+      var PAD = 24;
+      var KEY_FONT_MAX = 11;
+      var KEY_FONT_MIN = 8;
+      var PAGE_FONT = 10;
+
+      var sqlBox = document.getElementById("sql");
+      var runBtn = document.getElementById("run-btn");
+      var messages = document.getElementById("messages");
+      var resultsTable = document.getElementById("results");
+      var tableSelect = document.getElementById("table-select");
+      var sampleBtn = document.getElementById("sample-btn");
+      var treeNote = document.getElementById("tree-note");
+      var treeSvg = document.getElementById("tree-svg");
+
+      var measureCanvas = document.createElement("canvas");
+      var measureCtx = measureCanvas.getContext("2d");
+
+      function setMessage(text, isError) {
+        messages.textContent = text || "";
+        if (isError) {
+          messages.classList.add("error");
+        } else {
+          messages.classList.remove("error");
+        }
+      }
+
+      function clearResults() {
+        resultsTable.querySelector("thead").innerHTML = "";
+        resultsTable.querySelector("tbody").innerHTML = "";
+      }
+
+      function showResults(columns, rows) {
+        clearResults();
+        var thead = resultsTable.querySelector("thead");
+        var tbody = resultsTable.querySelector("tbody");
+        var hr = document.createElement("tr");
+        columns.forEach(function (col) {
+          var th = document.createElement("th");
+          th.textContent = col;
+          hr.appendChild(th);
+        });
+        thead.appendChild(hr);
+
+        rows.forEach(function (row) {
+          var tr = document.createElement("tr");
+          row.forEach(function (cell) {
+            var td = document.createElement("td");
+            td.textContent = cell === null || cell === undefined ? "" : String(cell);
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+      }
+
+      function truncateKeys(keys) {
+        if (!keys || keys.length <= 6) {
+          return (keys || []).join(", ");
+        }
+        var head = keys.slice(0, 3).join(", ");
+        var tail = keys.slice(-2).join(", ");
+        return head + ", ... , " + tail;
+      }
+
+      function measureText(text, fontSize) {
+        measureCtx.font =
+          fontSize + 'px Consolas, "Courier New", monospace';
+        return measureCtx.measureText(text || "").width;
+      }
+
+      function fitTextToWidth(text, maxWidth, maxFont, minFont) {
+        var fontSize = maxFont;
+        var content = text || "";
+        while (fontSize > minFont && measureText(content, fontSize) > maxWidth) {
+          fontSize -= 1;
+        }
+        if (measureText(content, fontSize) <= maxWidth) {
+          return {
+            text: content,
+            fontSize: fontSize,
+            width: measureText(content, fontSize)
+          };
+        }
+        var ellipsis = "...";
+        if (measureText(ellipsis, fontSize) > maxWidth) {
+          return { text: ellipsis, fontSize: fontSize, width: measureText(ellipsis, fontSize) };
+        }
+        var lo = 0;
+        var hi = content.length;
+        while (lo < hi) {
+          var mid = Math.ceil((lo + hi) / 2);
+          var candidate = content.slice(0, mid) + ellipsis;
+          if (measureText(candidate, fontSize) <= maxWidth) {
+            lo = mid;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        var finalText = lo > 0 ? content.slice(0, lo) + ellipsis : ellipsis;
+        return {
+          text: finalText,
+          fontSize: fontSize,
+          width: measureText(finalText, fontSize)
+        };
+      }
+
+      function nodeLayout(n) {
+        var pageRaw = "p" + n.page + " · " + n.type;
+        var keysRaw = truncateKeys(n.keys);
+        var innerMax = MAX_BOX_W - BOX_PAD_X * 2;
+        var pageFit = fitTextToWidth(pageRaw, innerMax, PAGE_FONT, PAGE_FONT);
+        var keysFit = fitTextToWidth(keysRaw, innerMax, KEY_FONT_MAX, KEY_FONT_MIN);
+        var contentW = Math.max(pageFit.width, keysFit.width);
+        var boxW = Math.ceil(
+          Math.max(MIN_BOX_W, Math.min(MAX_BOX_W, contentW + BOX_PAD_X * 2))
+        );
+        // Re-fit against the final inner width so text never spills the box.
+        var finalInner = boxW - BOX_PAD_X * 2;
+        pageFit = fitTextToWidth(pageRaw, finalInner, PAGE_FONT, PAGE_FONT);
+        keysFit = fitTextToWidth(keysRaw, finalInner, KEY_FONT_MAX, KEY_FONT_MIN);
+        return {
+          w: boxW,
+          h: BOX_H,
+          pageText: pageFit.text,
+          pageFont: pageFit.fontSize,
+          keysText: keysFit.text,
+          keysFont: keysFit.fontSize
+        };
+      }
+
+      function clearTree() {
+        while (treeSvg.firstChild) {
+          treeSvg.removeChild(treeSvg.firstChild);
+        }
+        treeSvg.removeAttribute("viewBox");
+        treeSvg.removeAttribute("preserveAspectRatio");
+        treeSvg.style.minWidth = "";
+        treeSvg.setAttribute("width", "100%");
+        treeSvg.removeAttribute("height");
+        treeNote.textContent = "";
+      }
+
+      function drawTree(data) {
+        clearTree();
+        if (!data || !data.nodes) {
+          return;
+        }
+        if (data.nodes.length > MAX_NODES) {
+          treeNote.textContent =
+            "Tree has " + data.nodes.length +
+            " nodes — too large to draw (limit " + MAX_NODES + ").";
+          return;
+        }
+
+        var nodes = data.nodes;
+        var byPage = {};
+        nodes.forEach(function (n) { byPage[n.page] = n; });
+
+        var internals = nodes.filter(function (n) { return n.type === "internal"; });
+        var leaves = nodes.filter(function (n) { return n.type === "leaf"; });
+
+        // Order leaves left-to-right by following next_leaf from the leftmost.
+        var leafOrder = [];
+        if (leaves.length) {
+          var leftmost = null;
+          var pointedAt = {};
+          leaves.forEach(function (n) {
+            if (n.next_leaf) pointedAt[n.next_leaf] = true;
+          });
+          leaves.forEach(function (n) {
+            if (!pointedAt[n.page]) leftmost = n;
+          });
+          if (!leftmost) leftmost = leaves[0];
+          var cur = leftmost;
+          var seen = {};
+          while (cur && !seen[cur.page]) {
+            seen[cur.page] = true;
+            leafOrder.push(cur);
+            cur = cur.next_leaf ? byPage[cur.next_leaf] : null;
+          }
+          // Any leaf we missed (should not happen) — append.
+          leaves.forEach(function (n) {
+            if (!seen[n.page]) leafOrder.push(n);
+          });
+        }
+
+        // Group internal nodes by depth via BFS from root.
+        var depthOf = {};
+        depthOf[data.root] = 0;
+        var queue = [data.root];
+        var maxInternalDepth = -1;
+        while (queue.length) {
+          var p = queue.shift();
+          var node = byPage[p];
+          if (!node || node.type !== "internal") continue;
+          var d = depthOf[p];
+          if (d > maxInternalDepth) maxInternalDepth = d;
+          (node.children || []).forEach(function (c) {
+            if (depthOf[c] === undefined) {
+              depthOf[c] = d + 1;
+              queue.push(c);
+            }
+          });
+        }
+
+        var levels = [];
+        for (var i = 0; i <= maxInternalDepth; i++) {
+          levels.push([]);
+        }
+        internals.forEach(function (n) {
+          var d = depthOf[n.page];
+          if (d === undefined) d = 0;
+          if (!levels[d]) levels[d] = [];
+          levels[d].push(n);
+        });
+
+        var layouts = {};
+        nodes.forEach(function (n) {
+          layouts[n.page] = nodeLayout(n);
+        });
+
+        function rowWidth(rowNodes) {
+          if (!rowNodes.length) return 0;
+          var total = 0;
+          rowNodes.forEach(function (n) {
+            total += layouts[n.page].w;
+          });
+          return total + (rowNodes.length - 1) * H_GAP;
+        }
+
+        var leafRowWidth = rowWidth(leafOrder);
+        var maxLevelWidth = Math.max(leafRowWidth, 1);
+        levels.forEach(function (lvl) {
+          var w = rowWidth(lvl);
+          if (w > maxLevelWidth) maxLevelWidth = w;
+        });
+
+        var svgW = maxLevelWidth + PAD * 2;
+        var internalRows = levels.length;
+        var svgH = PAD * 2 + internalRows * (BOX_H + V_GAP) + BOX_H;
+        if (internalRows === 0 && leafOrder.length) {
+          svgH = PAD * 2 + BOX_H;
+        }
+
+        treeSvg.setAttribute("viewBox", "0 0 " + svgW + " " + svgH);
+        treeSvg.setAttribute("preserveAspectRatio", "xMidYMin meet");
+        treeSvg.setAttribute("width", "100%");
+        treeSvg.removeAttribute("height");
+        // Keep a readable intrinsic size so a wide tree scrolls inside the wrap
+        // instead of shrinking text to unreadability or stretching the page.
+        treeSvg.style.minWidth = svgW + "px";
+
+        // Arrow marker for leaf links.
+        var defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+        var marker = document.createElementNS("http://www.w3.org/2000/svg", "marker");
+        marker.setAttribute("id", "arrowhead");
+        marker.setAttribute("markerWidth", "8");
+        marker.setAttribute("markerHeight", "6");
+        marker.setAttribute("refX", "7");
+        marker.setAttribute("refY", "3");
+        marker.setAttribute("orient", "auto");
+        var tip = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+        tip.setAttribute("points", "0 0, 8 3, 0 6");
+        tip.setAttribute("fill", "#3d3a34");
+        marker.appendChild(tip);
+        defs.appendChild(marker);
+        treeSvg.appendChild(defs);
+
+        var positions = {}; // page -> {x, y, w, h}
+
+        function placeRow(rowNodes, y) {
+          var count = rowNodes.length;
+          if (!count) return;
+          var rowW = rowWidth(rowNodes);
+          var startX = (svgW - rowW) / 2;
+          var x = startX;
+          rowNodes.forEach(function (n) {
+            var layout = layouts[n.page];
+            positions[n.page] = { x: x, y: y, w: layout.w, h: layout.h };
+            x += layout.w + H_GAP;
+          });
+        }
+
+        levels.forEach(function (lvl, di) {
+          placeRow(lvl, PAD + di * (BOX_H + V_GAP));
+        });
+
+        var leafY = PAD + internalRows * (BOX_H + V_GAP);
+        if (internalRows === 0) leafY = PAD;
+        placeRow(leafOrder, leafY);
+
+        // Parent → child edges (straight lines into leaf / internal children).
+        internals.forEach(function (n) {
+          var from = positions[n.page];
+          if (!from) return;
+          (n.children || []).forEach(function (c) {
+            var to = positions[c];
+            if (!to) return;
+            var line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+            line.setAttribute("class", "edge");
+            line.setAttribute("x1", String(from.x + from.w / 2));
+            line.setAttribute("y1", String(from.y + from.h));
+            line.setAttribute("x2", String(to.x + to.w / 2));
+            line.setAttribute("y2", String(to.y));
+            treeSvg.appendChild(line);
+          });
+        });
+
+        // Leaf next-pointer arrows along the bottom row.
+        leafOrder.forEach(function (n) {
+          if (!n.next_leaf) return;
+          var from = positions[n.page];
+          var to = positions[n.next_leaf];
+          if (!from || !to) return;
+          var path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+          var y = from.y + from.h + 14;
+          var x1 = from.x + from.w - 4;
+          var x2 = to.x + 4;
+          path.setAttribute("class", "leaf-link");
+          path.setAttribute(
+            "d",
+            "M " + x1 + " " + (from.y + from.h / 2) +
+            " C " + x1 + " " + y + ", " + x2 + " " + y + ", " +
+            x2 + " " + (to.y + to.h / 2)
+          );
+          treeSvg.appendChild(path);
+        });
+
+        // Draw node boxes on top of edges.
+        nodes.forEach(function (n) {
+          var pos = positions[n.page];
+          var layout = layouts[n.page];
+          if (!pos || !layout) return;
+          var g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+
+          var clipId = "clip-p" + n.page;
+          var clipPath = document.createElementNS("http://www.w3.org/2000/svg", "clipPath");
+          clipPath.setAttribute("id", clipId);
+          var clipRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+          clipRect.setAttribute("x", String(pos.x));
+          clipRect.setAttribute("y", String(pos.y));
+          clipRect.setAttribute("width", String(pos.w));
+          clipRect.setAttribute("height", String(pos.h));
+          clipRect.setAttribute("rx", "3");
+          clipPath.appendChild(clipRect);
+          defs.appendChild(clipPath);
+
+          var rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+          rect.setAttribute("class", "node-box " + n.type);
+          rect.setAttribute("x", String(pos.x));
+          rect.setAttribute("y", String(pos.y));
+          rect.setAttribute("width", String(pos.w));
+          rect.setAttribute("height", String(pos.h));
+          rect.setAttribute("rx", "3");
+          g.appendChild(rect);
+
+          var textGroup = document.createElementNS("http://www.w3.org/2000/svg", "g");
+          textGroup.setAttribute("clip-path", "url(#" + clipId + ")");
+
+          var pageLabel = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          pageLabel.setAttribute("class", "page-label");
+          pageLabel.setAttribute("x", String(pos.x + BOX_PAD_X));
+          pageLabel.setAttribute("y", String(pos.y + 15));
+          pageLabel.setAttribute("font-size", String(layout.pageFont));
+          pageLabel.textContent = layout.pageText;
+          textGroup.appendChild(pageLabel);
+
+          var keysLabel = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          keysLabel.setAttribute("x", String(pos.x + BOX_PAD_X));
+          keysLabel.setAttribute("y", String(pos.y + 33));
+          keysLabel.setAttribute("font-size", String(layout.keysFont));
+          keysLabel.textContent = layout.keysText;
+          textGroup.appendChild(keysLabel);
+
+          g.appendChild(textGroup);
+          treeSvg.appendChild(g);
+        });
+      }
+
+      function refreshTables(preferred) {
+        return fetch("/api/tables")
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            var tables = data.tables || [];
+            var prev = preferred || tableSelect.value;
+            tableSelect.innerHTML = "";
+            if (!tables.length) {
+              var empty = document.createElement("option");
+              empty.value = "";
+              empty.textContent = "(no tables)";
+              tableSelect.appendChild(empty);
+              clearTree();
+              return;
+            }
+            tables.forEach(function (name) {
+              var opt = document.createElement("option");
+              opt.value = name;
+              opt.textContent = name;
+              tableSelect.appendChild(opt);
+            });
+            if (prev && tables.indexOf(prev) >= 0) {
+              tableSelect.value = prev;
+            }
+            return refreshTree();
+          });
+      }
+
+      function refreshTree() {
+        var name = tableSelect.value;
+        if (!name) {
+          clearTree();
+          return Promise.resolve();
+        }
+        return fetch("/api/tree/" + encodeURIComponent(name))
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data.error) {
+              clearTree();
+              treeNote.textContent = data.error;
+              return;
+            }
+            drawTree(data);
+          });
+      }
+
+      function runSql() {
+        var sql = sqlBox.value;
+        setMessage("");
+        clearResults();
+
+        fetch("/api/execute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sql: sql })
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data.error) {
+              setMessage(data.error, true);
+            } else if (data.columns && data.rows) {
+              showResults(data.columns, data.rows);
+              setMessage(data.rows.length + (data.rows.length === 1 ? " row" : " rows"));
+            } else if (data.message) {
+              setMessage(data.message, false);
+            }
+            return refreshTables();
+          })
+          .catch(function (err) {
+            setMessage(String(err), true);
+          });
+      }
+
+      function loadSampleData() {
+        setMessage("");
+        clearResults();
+        var selected = tableSelect.value || "";
+
+        fetch("/api/sample-data", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ table: selected })
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data.error) {
+              setMessage(data.error, true);
+              return;
+            }
+            setMessage(data.message || ("Inserted " + data.inserted + " rows"), false);
+            return refreshTables(data.table);
+          })
+          .catch(function (err) {
+            setMessage(String(err), true);
+          });
+      }
+
+      runBtn.addEventListener("click", runSql);
+      sampleBtn.addEventListener("click", loadSampleData);
+      sqlBox.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+          ev.preventDefault();
+          runSql();
+        }
+      });
+      tableSelect.addEventListener("change", function () {
+        refreshTree();
+      });
+
+      refreshTables();
+    })();
+  </script>
+</body>
+</html>

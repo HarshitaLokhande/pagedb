@@ -8,11 +8,13 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 ## Architecture
 
 ```text
-                 ┌─────────────────────┐
-                 │   CLI shell (cli)   │
-                 │  "pagedb> " prompt  │
+         ┌────────────────┐    ┌────────────────┐
+         │  CLI shell     │    │  Web UI (Flask)│
+         │  pagedb_core   │    │  pagedb_core   │
+         │  .cli          │    │  .web + SVG    │
+         └───────┬────────┘    └───────┬────────┘
+                 │ SQL text            │ HTTP + SQL
                  └──────────┬──────────┘
-                            │ SQL text
                             ▼
                  ┌─────────────────────┐
                  │      Database       │
@@ -40,9 +42,10 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 | Layer | Role |
 |-------|------|
 | **CLI** | Interactive SQL shell |
+| **Web UI** | Single-page Flask UI: run SQL, show results / EXPLAIN, draw the B+ tree as SVG |
 | **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `INSERT` / `SELECT` / `DELETE` / `UPDATE` / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
 | **Planner** | Rule-based access path (`PK_POINT_LOOKUP`, `PK_RANGE_SCAN`, `FULL_TABLE_SCAN`); powers `EXPLAIN` and the executor |
-| **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge |
+| **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge; `export_structure()` for the UI |
 | **Pager** | Fixed-size pages, cache, allocate; defers main-file writes inside a transaction |
 | **WAL** | Log pages before writing the main file; redo on open; one fsync per COMMIT batch |
 
@@ -103,13 +106,39 @@ unit (one WAL fsync for the batch). `ROLLBACK` undoes everything since
 `PK_RANGE_SCAN`, or `FULL_TABLE_SCAN`) without changing any data. Full-scan
 estimates use the real per-table row count stored in the catalog.
 
+## Web UI
+
+Install runtime dependencies (Flask) into your venv, then start the UI:
+
+```bash
+pip install -r requirements.txt
+python -m pagedb_core.web mydb.db
+```
+
+Open [http://127.0.0.1:5000/](http://127.0.0.1:5000/) in a browser. The
+server binds to `127.0.0.1` only.
+
+The page has:
+
+- a SQL textarea and **Run** button (`Ctrl+Enter` also runs)
+- a results table for `SELECT`
+- a messages / `EXPLAIN` area
+- a table dropdown and an SVG drawing of that table’s B+ tree
+  (internal nodes above, leaves in a row, leaf links as arrows)
+
+`BEGIN` / `COMMIT` / `ROLLBACK` work across requests because the process
+keeps one shared `Database` object (requests are handled one at a time).
+Trees with more than 200 nodes show a “too large to draw” note instead
+of an SVG.
+
 ## Tests
 
 ```bash
 python -m pytest
 ```
 
-All unit tests (pager, B+ tree, SQL, WAL, CLI helpers) should pass.
+All unit tests (pager, B+ tree, SQL, WAL, CLI helpers, web UI) should pass.
+Skip long stress tests with `python -m pytest -m "not slow"`.
 
 ## Benchmarks
 

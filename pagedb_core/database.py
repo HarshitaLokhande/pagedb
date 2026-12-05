@@ -29,6 +29,7 @@ from pagedb_core.errors import (
     DuplicateTableError,
     SQLSyntaxError,
     TransactionError,
+    UnknownTableError,
 )
 from pagedb_core.executor import TableInfo, execute_statement
 from pagedb_core.pager import PAGE_SIZE, Pager
@@ -123,6 +124,17 @@ class Database:
         self.tables.clear()
         self.trees.clear()
         self._txn_tables = None
+
+    def export_tree(self, table_name: str) -> dict:
+        """
+        Return the B+ tree structure for `table_name` (read-only).
+
+        Raises UnknownTableError if the table is not in the catalog.
+        """
+        tree = self.trees.get(table_name)
+        if tree is None:
+            raise UnknownTableError(f"Unknown table: {table_name!r}")
+        return tree.export_structure()
 
     # ------------------------------------------------------------------
     # BEGIN / COMMIT / ROLLBACK

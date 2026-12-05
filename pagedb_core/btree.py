@@ -147,6 +147,7 @@ class BPlusTree:
     range_scan(start, end) -> list      inclusive sorted range
     delete(key) -> bool                 remove a key (True if it existed)
     check_invariants()                  raise AssertionError if tree is corrupt
+    export_structure() -> dict          read-only snapshot for the web UI
 
     The SQL layer can also:
     create_new_tree(pager)              allocate a fresh root leaf (no meta page)
@@ -1419,3 +1420,71 @@ class BPlusTree:
             keys.extend(leaf_keys)
             page_num = next_leaf
         return keys
+
+    # ------------------------------------------------------------------
+    # Public API: export_structure (read-only, for the web UI)
+    # ------------------------------------------------------------------
+
+    def export_structure(self) -> dict:
+        """
+        Return a plain-data snapshot of this B+ tree for visualization.
+
+        Shape:
+            {
+              "root": <page number>,
+              "height": <number of levels, 1 = single leaf>,
+              "nodes": [
+                # leaf:
+                {"page": N, "type": "leaf", "keys": [...], "next_leaf": M},
+                # internal:
+                {"page": N, "type": "internal", "keys": [...], "children": [...]},
+                ...
+              ]
+            }
+
+        Only reads pages — never writes.  Leaf nodes export keys only
+        (values are omitted so the UI stays simple and small).
+        """
+        nodes: list[dict] = []
+        # Queue holds (page_number, depth).  BFS keeps parents before children.
+        queue: list[tuple[int, int]] = [(self.root, 0)]
+        visited: set[int] = set()
+        max_depth = 0
+
+        while queue:
+            page_num, depth = queue.pop(0)
+            if page_num in visited:
+                continue
+            visited.add(page_num)
+            if depth > max_depth:
+                max_depth = depth
+
+            page = self.pager.read_page(page_num)
+
+            if self._is_leaf(page):
+                keys, _values, next_leaf = self._leaf_read_all(page)
+                nodes.append(
+                    {
+                        "page": page_num,
+                        "type": "leaf",
+                        "keys": list(keys),
+                        "next_leaf": next_leaf,
+                    }
+                )
+            else:
+                keys, children = self._internal_read_all(page)
+                nodes.append(
+                    {
+                        "page": page_num,
+                        "type": "internal",
+                        "keys": list(keys),
+                        "children": list(children),
+                    }
+                )
+                for child in children:
+                    if child not in visited:
+                        queue.append((child, depth + 1))
+
+        # height = levels counted from 1 (leaf-only tree → height 1).
+        height = max_depth + 1
+        return {"root": self.root, "height": height, "nodes": nodes}
