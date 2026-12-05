@@ -150,7 +150,58 @@ def create_app(db: Database) -> Flask:
             }
         )
 
+    @app.post("/api/reset")
+    def api_reset():
+        """
+        Drop every index and table through normal DROP SQL.
+
+        Refuses while an explicit transaction is open so BEGIN / COMMIT
+        stay consistent. Uses DROP INDEX then DROP TABLE so the free list
+        and WAL follow the same path as a hand-typed cleanup.
+        """
+        with lock:
+            if db.pager.in_transaction:
+                return jsonify(
+                    {
+                        "error": (
+                            "Cannot reset while a transaction is open. "
+                            "COMMIT or ROLLBACK first."
+                        )
+                    }
+                )
+            try:
+                _reset_database(db)
+            except PageDBError as exc:
+                return jsonify({"error": str(exc)})
+            except Exception as exc:  # noqa: BLE001 — API must stay alive
+                return jsonify({"error": str(exc)})
+
+        return jsonify({"message": "Database reset. All tables and data deleted."})
+
     return app
+
+
+def _reset_database(db: Database) -> None:
+    """
+    Drop indexes then tables via Database.execute (normal DROP paths).
+
+    Non-unique indexes are dropped with DROP INDEX. UNIQUE indexes that
+    enforce constraints cannot use DROP INDEX; DROP TABLE frees them.
+    """
+    # Snapshot names first — execute mutates the catalogs.
+    index_names = list(db.indexes.keys())
+    for name in index_names:
+        idx = db.indexes.get(name)
+        if idx is None:
+            continue
+        if idx.is_unique:
+            # UNIQUE indexes are removed with their table.
+            continue
+        db.execute(f"DROP INDEX {name}")
+
+    table_names = list(db.tables.keys())
+    for name in table_names:
+        db.execute(f"DROP TABLE {name}")
 
 
 def _next_sample_key(db: Database, table_name: str) -> int:

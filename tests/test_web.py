@@ -339,6 +339,102 @@ class TestWebAPI(unittest.TestCase):
                 leaf_keys.extend(node["keys"])
         self.assertEqual(sorted(leaf_keys), list(range(1, 301)))
 
+    def test_reset_empties_tables_and_indexes(self):
+        """POST /api/reset drops every table and index via normal DROP paths."""
+        self.client.post(
+            "/api/execute",
+            json={"sql": "CREATE TABLE users (id INT, name TEXT)"},
+        )
+        self.client.post(
+            "/api/execute",
+            json={"sql": "CREATE TABLE orders (id INT, qty INT)"},
+        )
+        self.client.post(
+            "/api/execute",
+            json={"sql": "INSERT INTO users VALUES (1, 'A')"},
+        )
+        self.client.post(
+            "/api/execute",
+            json={"sql": "CREATE INDEX idx_name ON users (name)"},
+        )
+
+        self.assertEqual(sorted(self.db.tables.keys()), ["orders", "users"])
+        self.assertIn("idx_name", self.db.indexes)
+
+        resp = self.client.post("/api/reset")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIsNotNone(data)
+        self.assertNotIn("error", data)
+        self.assertIn("message", data)
+
+        self.assertEqual(list(self.db.tables.keys()), [])
+        self.assertEqual(list(self.db.indexes.keys()), [])
+        tables = self.client.get("/api/tables").get_json()
+        self.assertEqual(tables["tables"], [])
+
+    def test_reset_refused_during_transaction(self):
+        """Reset must refuse with a clear error while BEGIN is open."""
+        self.client.post(
+            "/api/execute",
+            json={"sql": "CREATE TABLE t (id INT, name TEXT)"},
+        )
+        self.client.post("/api/execute", json={"sql": "BEGIN"})
+        self.client.post(
+            "/api/execute",
+            json={"sql": "INSERT INTO t VALUES (1, 'x')"},
+        )
+
+        resp = self.client.post("/api/reset")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIn("error", data)
+        self.assertRegex(data["error"].lower(), r"transaction")
+
+        # Table and uncommitted work still exist; transaction still open.
+        self.assertTrue(self.db.pager.in_transaction)
+        self.assertIn("t", self.db.tables)
+
+        self.client.post("/api/execute", json={"sql": "ROLLBACK"})
+        select = self.client.post(
+            "/api/execute",
+            json={"sql": "SELECT * FROM t"},
+        ).get_json()
+        self.assertEqual(select["rows"], [])
+
+    def test_database_works_after_reset(self):
+        """After reset, CREATE / INSERT / SELECT still work normally."""
+        self.client.post(
+            "/api/execute",
+            json={"sql": "CREATE TABLE old (id INT, v TEXT)"},
+        )
+        self.client.post(
+            "/api/execute",
+            json={"sql": "INSERT INTO old VALUES (1, 'gone')"},
+        )
+
+        resp = self.client.post("/api/reset")
+        self.assertNotIn("error", resp.get_json())
+        self.assertEqual(self.client.get("/api/tables").get_json()["tables"], [])
+
+        self.client.post(
+            "/api/execute",
+            json={"sql": "CREATE TABLE fresh (id INT, name TEXT)"},
+        )
+        self.client.post(
+            "/api/execute",
+            json={"sql": "INSERT INTO fresh VALUES (7, 'ok')"},
+        )
+        select = self.client.post(
+            "/api/execute",
+            json={"sql": "SELECT * FROM fresh"},
+        ).get_json()
+        self.assertEqual(select["columns"], ["id", "name"])
+        self.assertEqual(select["rows"], [[7, "ok"]])
+        self.assertEqual(
+            self.client.get("/api/tables").get_json()["tables"], ["fresh"]
+        )
+
 
 class TestWebMainLocked(unittest.TestCase):
     """Web start-up must report a locked database without a traceback."""

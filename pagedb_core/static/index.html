@@ -281,9 +281,127 @@
     button:hover { background: var(--accent-hover); }
     button:active { background: var(--accent-hover); filter: brightness(0.95); }
 
+    button.secondary {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    button.secondary:hover {
+      background: var(--accent-soft);
+      color: var(--text);
+    }
+
+    button.danger {
+      background: var(--error);
+      color: #ffffff;
+    }
+
+    button.danger:hover {
+      filter: brightness(0.92);
+      background: var(--error);
+    }
+
     .hint {
       color: var(--muted-text);
       font-size: 0.85rem;
+    }
+
+    #reset-confirm {
+      display: none;
+      margin-top: 0.75rem;
+      padding: 0.75rem 0.9rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--accent-soft);
+    }
+
+    #reset-confirm.visible {
+      display: block;
+    }
+
+    #reset-confirm p {
+      margin: 0 0 0.65rem;
+      color: var(--text);
+      font-size: 0.92rem;
+    }
+
+    #reset-confirm .actions {
+      margin-top: 0;
+    }
+
+    #history-panel {
+      margin-top: 0.9rem;
+    }
+
+    #history-panel .history-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.45rem;
+    }
+
+    #history-panel .history-label {
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted-text);
+      font-weight: 600;
+    }
+
+    #history-panel button {
+      padding: 0.35rem 0.75rem;
+      font-size: 0.85rem;
+      min-height: 32px;
+    }
+
+    #history-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      max-height: 9rem;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--input-bg);
+    }
+
+    #history-list:empty {
+      display: none;
+    }
+
+    #history-list li {
+      margin: 0;
+      padding: 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    #history-list li:last-child {
+      border-bottom: none;
+    }
+
+    #history-list button.history-item {
+      display: block;
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      color: var(--text);
+      border: none;
+      border-radius: 0;
+      padding: 0.45rem 0.65rem;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      min-height: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    #history-list button.history-item:hover {
+      background: var(--accent-soft);
+      color: var(--text);
     }
 
     #messages {
@@ -492,7 +610,22 @@
         placeholder="CREATE TABLE users (id INT, name TEXT);">CREATE TABLE users (id INT, name TEXT);</textarea>
       <div class="actions">
         <button type="button" id="run-btn">Run</button>
+        <button type="button" id="reset-btn" class="secondary">Reset database</button>
         <span class="hint">Ctrl+Enter also runs · one statement at a time</span>
+      </div>
+      <div id="reset-confirm" role="group" aria-label="Confirm reset">
+        <p>This deletes all tables and data</p>
+        <div class="actions">
+          <button type="button" id="reset-confirm-btn" class="danger">Confirm reset</button>
+          <button type="button" id="reset-cancel-btn" class="secondary">Cancel</button>
+        </div>
+      </div>
+      <div id="history-panel">
+        <div class="history-head">
+          <span class="history-label">Query history</span>
+          <button type="button" id="clear-history-btn" class="secondary">Clear history</button>
+        </div>
+        <ul id="history-list" aria-label="Recent SQL statements"></ul>
       </div>
     </section>
 
@@ -517,7 +650,7 @@
         <label for="table-select">Table</label>
         <select id="table-select"></select>
         <button type="button" id="sample-btn">Load sample data</button>
-        <span class="hint">300 rows in one transaction</span>
+        <span class="hint">300 rows in one transaction · Reset clears everything</span>
       </div>
       <div id="tree-note"></div>
       <div id="tree-svg-wrap">
@@ -538,9 +671,17 @@
       var V_GAP = 70;
       var PAD = 24;
       var THEME_KEY = "pagedb-theme";
+      var HISTORY_KEY = "pagedb-query-history";
+      var HISTORY_LIMIT = 50;
 
       var sqlBox = document.getElementById("sql");
       var runBtn = document.getElementById("run-btn");
+      var resetBtn = document.getElementById("reset-btn");
+      var resetConfirm = document.getElementById("reset-confirm");
+      var resetConfirmBtn = document.getElementById("reset-confirm-btn");
+      var resetCancelBtn = document.getElementById("reset-cancel-btn");
+      var historyList = document.getElementById("history-list");
+      var clearHistoryBtn = document.getElementById("clear-history-btn");
       var messages = document.getElementById("messages");
       var resultsTable = document.getElementById("results");
       var tableSelect = document.getElementById("table-select");
@@ -549,6 +690,8 @@
       var treeCanvas = document.getElementById("tree-canvas");
       var treeSvg = document.getElementById("tree-svg");
       var themeSelect = document.getElementById("theme-select");
+
+      var queryHistory = [];
 
       function applyTheme(theme, persist) {
         document.documentElement.setAttribute("data-theme", theme);
@@ -584,6 +727,88 @@
       themeSelect.addEventListener("change", function () {
         applyTheme(themeSelect.value, true);
       });
+
+      function loadHistory() {
+        var raw = null;
+        try {
+          raw = localStorage.getItem(HISTORY_KEY);
+        } catch (e) {
+          raw = null;
+        }
+        if (!raw) {
+          queryHistory = [];
+          return;
+        }
+        try {
+          var parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            queryHistory = parsed
+              .filter(function (item) { return typeof item === "string"; })
+              .slice(0, HISTORY_LIMIT);
+          } else {
+            queryHistory = [];
+          }
+        } catch (e) {
+          queryHistory = [];
+        }
+      }
+
+      function saveHistory() {
+        try {
+          localStorage.setItem(HISTORY_KEY, JSON.stringify(queryHistory));
+        } catch (e) {}
+      }
+
+      function renderHistory() {
+        historyList.innerHTML = "";
+        queryHistory.forEach(function (sql, index) {
+          var li = document.createElement("li");
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "history-item";
+          btn.textContent = sql;
+          btn.title = sql;
+          btn.addEventListener("click", function () {
+            sqlBox.value = queryHistory[index];
+            sqlBox.focus();
+          });
+          li.appendChild(btn);
+          historyList.appendChild(li);
+        });
+      }
+
+      function rememberSql(sql) {
+        var cleaned = (sql || "").trim();
+        if (!cleaned) {
+          return;
+        }
+        if (queryHistory.length && queryHistory[0] === cleaned) {
+          return;
+        }
+        queryHistory.unshift(cleaned);
+        if (queryHistory.length > HISTORY_LIMIT) {
+          queryHistory = queryHistory.slice(0, HISTORY_LIMIT);
+        }
+        saveHistory();
+        renderHistory();
+      }
+
+      function clearHistory() {
+        queryHistory = [];
+        saveHistory();
+        renderHistory();
+      }
+
+      function hideResetConfirm() {
+        resetConfirm.classList.remove("visible");
+      }
+
+      function showResetConfirm() {
+        resetConfirm.classList.add("visible");
+      }
+
+      loadHistory();
+      renderHistory();
 
       function setMessage(text, isError) {
         messages.textContent = text || "";
@@ -913,6 +1138,7 @@
         var sql = sqlBox.value;
         setMessage("");
         clearResults();
+        hideResetConfirm();
 
         fetch("/api/execute", {
           method: "POST",
@@ -921,6 +1147,7 @@
         })
           .then(function (r) { return r.json(); })
           .then(function (data) {
+            rememberSql(sql);
             if (data.error) {
               setMessage(data.error, true);
             } else if (data.columns && data.rows) {
@@ -939,6 +1166,7 @@
       function loadSampleData() {
         setMessage("");
         clearResults();
+        hideResetConfirm();
         var selected = tableSelect.value || "";
 
         fetch("/api/sample-data", {
@@ -960,8 +1188,41 @@
           });
       }
 
+      function resetDatabase() {
+        setMessage("");
+        clearResults();
+
+        fetch("/api/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            hideResetConfirm();
+            if (data.error) {
+              setMessage(data.error, true);
+              return;
+            }
+            setMessage(data.message || "Database reset.", false);
+            clearResults();
+            clearTree();
+            return refreshTables();
+          })
+          .catch(function (err) {
+            hideResetConfirm();
+            setMessage(String(err), true);
+          });
+      }
+
       runBtn.addEventListener("click", runSql);
       sampleBtn.addEventListener("click", loadSampleData);
+      resetBtn.addEventListener("click", function () {
+        showResetConfirm();
+      });
+      resetConfirmBtn.addEventListener("click", resetDatabase);
+      resetCancelBtn.addEventListener("click", hideResetConfirm);
+      clearHistoryBtn.addEventListener("click", clearHistory);
       sqlBox.addEventListener("keydown", function (ev) {
         if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
           ev.preventDefault();
