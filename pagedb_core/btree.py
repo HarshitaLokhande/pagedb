@@ -136,6 +136,39 @@ META_FORMAT = "<II"
 META_SIZE = struct.calcsize(META_FORMAT)  # 8
 
 
+class FreePageList:
+    """
+    Singly linked list of reusable pages.
+
+    Each free page stores the next free page number in its first four
+    bytes (0 = end of list).  The list *head* is owned by the caller:
+    standalone trees keep it on the metadata page; Database keeps one
+    shared head in the catalog for all SQL tables.
+    """
+
+    def __init__(self, pager: Pager, head: int = 0):
+        self.pager = pager
+        self.head = head
+
+    def allocate(self) -> Optional[int]:
+        """Pop one free page, or return None if the list is empty."""
+        if self.head == 0:
+            return None
+        page_num = self.head
+        raw = self.pager.read_page(page_num)
+        self.head = struct.unpack_from("<I", raw, 0)[0]
+        # Clear before handing the page back as a fresh node.
+        self.pager.write_page(page_num, b"\x00" * PAGE_SIZE)
+        return page_num
+
+    def free(self, page_num: int) -> None:
+        """Push page_num onto the front of the free list."""
+        page = bytearray(PAGE_SIZE)
+        struct.pack_into("<I", page, 0, self.head)
+        self.pager.write_page(page_num, bytes(page))
+        self.head = page_num
+
+
 class BPlusTree:
     """
     Persistent B+ tree of integer keys -> small byte-string values.
@@ -150,8 +183,8 @@ class BPlusTree:
     export_structure() -> dict          read-only snapshot for the web UI
 
     The SQL layer can also:
-    create_new_tree(pager)              allocate a fresh root leaf (no meta page)
-    attach(pager, root_page)            open an existing root (no meta page)
+    create_new_tree(pager, free_list)   allocate a fresh root leaf (no meta page)
+    attach(pager, root_page, free_list) open an existing root (no meta page)
     """
 
     def __init__(self, pager: Pager):
@@ -165,9 +198,9 @@ class BPlusTree:
         # Trees owned by Database set this to False and track the root
         # in the catalog instead.
         self._persist_meta = True
-        # Head of the free-page linked list (0 = none).  Only used when
-        # _persist_meta is True; otherwise deleted pages are leaked.
-        self._free_head = 0
+        # Standalone trees own a private free list (head on META_PAGE).
+        # Database-owned trees share Database.free_list instead.
+        self._free_list = FreePageList(pager, head=0)
 
         # Fresh database: only page 0 (pager header) exists.
         # We need to create metadata + an empty leaf that will be the root.
@@ -181,27 +214,37 @@ class BPlusTree:
             self._write_meta(root, free_head=0)
         else:
             # Reopening an existing tree: read root + free list from metadata.
-            self.root, self._free_head = self._read_meta()
+            self.root, free_head = self._read_meta()
+            self._free_list = FreePageList(pager, head=free_head)
 
     @classmethod
-    def create_new_tree(cls, pager: Pager) -> "BPlusTree":
+    def create_new_tree(
+        cls, pager: Pager, free_list: Optional[FreePageList] = None
+    ) -> "BPlusTree":
         """
         Allocate a brand-new empty leaf and return a tree rooted there.
 
         Used by the SQL Database so each table can have its own B+ tree
-        inside one shared pager file, without touching META_PAGE.
+        inside one shared pager file, without touching META_PAGE.  When
+        `free_list` is provided, new nodes (including the root) reuse
+        pages freed by any table.
         """
         tree = cls.__new__(cls)
         tree.pager = pager
         tree._persist_meta = False
-        tree._free_head = 0
-        root = pager.allocate_page()
+        tree._free_list = free_list if free_list is not None else FreePageList(pager)
+        root = tree._allocate_node()
         tree.root = root
         tree._write_empty_leaf(root, next_leaf=0)
         return tree
 
     @classmethod
-    def attach(cls, pager: Pager, root_page: int) -> "BPlusTree":
+    def attach(
+        cls,
+        pager: Pager,
+        root_page: int,
+        free_list: Optional[FreePageList] = None,
+    ) -> "BPlusTree":
         """
         Open an existing tree whose root page number is already known
         (for example, loaded from the SQL catalog).
@@ -209,9 +252,18 @@ class BPlusTree:
         tree = cls.__new__(cls)
         tree.pager = pager
         tree._persist_meta = False
-        tree._free_head = 0
+        tree._free_list = free_list if free_list is not None else FreePageList(pager)
         tree.root = root_page
         return tree
+
+    @property
+    def _free_head(self) -> int:
+        """Compatibility alias for the free-list head."""
+        return self._free_list.head
+
+    @_free_head.setter
+    def _free_head(self, value: int) -> None:
+        self._free_list.head = value
 
     # ------------------------------------------------------------------
     # Metadata helpers (page 1)
@@ -226,7 +278,7 @@ class BPlusTree:
     def _write_meta(self, root_page: int, free_head: Optional[int] = None) -> None:
         """Save root page number and free-list head into the metadata page."""
         if free_head is None:
-            free_head = self._free_head
+            free_head = self._free_list.head
         page = bytearray(PAGE_SIZE)
         struct.pack_into(META_FORMAT, page, 0, root_page, free_head)
         self.pager.write_page(META_PAGE, bytes(page))
@@ -243,7 +295,7 @@ class BPlusTree:
         # Only standalone trees write META_PAGE.  Database-owned trees
         # keep the catalog in sync after insert instead.
         if self._persist_meta:
-            self._write_meta(root_page, self._free_head)
+            self._write_meta(root_page, self._free_list.head)
 
     # ------------------------------------------------------------------
     # Free-page list (reuse pages freed by merges)
@@ -255,18 +307,16 @@ class BPlusTree:
 
         Prefer a page from the free list (left over from a earlier merge).
         If the free list is empty, grow the file through the Pager.
+
+        Standalone trees persist the new head on META_PAGE immediately.
+        Database-owned trees share Database.free_list; the catalog rewrite
+        in _sync_root / _write_catalog persists that head.
         """
-        if self._persist_meta and self._free_head != 0:
-            page_num = self._free_head
-            # Each free page stores the next free page number in its first
-            # four bytes (0 means end of list).
-            raw = self.pager.read_page(page_num)
-            next_free = struct.unpack_from("<I", raw, 0)[0]
-            self._free_head = next_free
-            self._write_meta(self.root, self._free_head)
-            # Clear the page before handing it to the caller.
-            self.pager.write_page(page_num, b"\x00" * PAGE_SIZE)
-            return page_num
+        reused = self._free_list.allocate()
+        if reused is not None:
+            if self._persist_meta:
+                self._write_meta(self.root, self._free_list.head)
+            return reused
 
         return self.pager.allocate_page()
 
@@ -275,21 +325,11 @@ class BPlusTree:
         Return a page to the free list after a merge removes a node.
 
         Standalone trees store the list head in META_PAGE.  Database-owned
-        trees (_persist_meta=False) have no private metadata page, so we
-        intentionally leak the page for now:
-
-            TODO(day8+): per-table free lists in the catalog for SQL trees.
+        trees push onto the shared catalog free list (Database.free_list).
         """
-        if not self._persist_meta:
-            # Leak the page (still allocated in the file, never reused).
-            return
-
-        # Push page_num onto the front of the free list.
-        page = bytearray(PAGE_SIZE)
-        struct.pack_into("<I", page, 0, self._free_head)
-        self.pager.write_page(page_num, bytes(page))
-        self._free_head = page_num
-        self._write_meta(self.root, self._free_head)
+        self._free_list.free(page_num)
+        if self._persist_meta:
+            self._write_meta(self.root, self._free_list.head)
 
     # ------------------------------------------------------------------
     # Low-level node packing / unpacking

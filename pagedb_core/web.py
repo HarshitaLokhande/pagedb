@@ -28,7 +28,7 @@ from flask import Flask, jsonify, request, send_from_directory
 
 from pagedb_core.cli import format_result
 from pagedb_core.database import Database
-from pagedb_core.errors import PageDBError
+from pagedb_core.errors import DatabaseLockedError, PageDBError
 from pagedb_core.executor import TableInfo
 
 # Folder that holds index.html (next to this file).
@@ -251,7 +251,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    db = Database(args.database)
+    try:
+        db = Database(args.database)
+    except DatabaseLockedError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     app = create_app(db)
     try:
         # Bind to localhost only — this is a learning tool, not a server.

@@ -4,15 +4,17 @@ Tests for the Flask web UI and B+ tree structure export.
 Uses Flask's test client — we never start a real HTTP server here.
 """
 
+import io
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from pagedb_core.btree import BPlusTree
 from pagedb_core.database import Database
 from pagedb_core.errors import UnknownTableError
 from pagedb_core.pager import Pager
-from pagedb_core.web import create_app
+from pagedb_core.web import create_app, main as web_main
 
 
 class TestExportStructure(unittest.TestCase):
@@ -336,3 +338,35 @@ class TestWebAPI(unittest.TestCase):
             if node["type"] == "leaf":
                 leaf_keys.extend(node["keys"])
         self.assertEqual(sorted(leaf_keys), list(range(1, 301)))
+
+
+class TestWebMainLocked(unittest.TestCase):
+    """Web start-up must report a locked database without a traceback."""
+
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        os.remove(self.path)
+        self.holder = Database(self.path)
+
+    def tearDown(self):
+        self.holder.close()
+        for suffix in ("", "-wal", "-lock"):
+            p = self.path + suffix
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+    def test_main_locked_prints_friendly_error_no_traceback(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+            code = web_main([self.path])
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertNotEqual(code, 0)
+        self.assertIn("locked", combined.lower())
+        self.assertIn("error:", combined.lower())
+        self.assertNotIn("traceback", combined.lower())
+        self.assertEqual(combined.strip().count("\n"), 0)

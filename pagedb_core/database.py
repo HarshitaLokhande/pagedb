@@ -3,12 +3,16 @@ database.py — public SQL front-end: Database(path).execute(sql)
 
 On-disk layout (one file shared by all tables)
 ----------------------------------------------
-Page 0   : Pager header (magic, page size, page count)
-Page 1   : Catalog — table names, column schemas, each table's root page
-Page 2+  : B+ tree nodes belonging to user tables
+Page 0   : Pager header (magic, page size, page count, format version)
+Page 1   : Catalog — free-list head, table names, schemas, roots, row counts
+Page 2+  : B+ tree nodes belonging to user tables (or free-list pages)
 
 Each table owns its own B+ tree.  The first INT column is the key;
 remaining columns are packed into the value (see rowcodec.py).
+
+One database-wide free list (head on the catalog page) is shared by every
+table's tree so a page freed by DELETE/merge in any table can be reused
+by any later allocate.
 
 Transactions
 ------------
@@ -18,14 +22,15 @@ is autocommit (one WAL commit marker per statement).
 Inside an explicit transaction, page writes go to the WAL and the
 in-memory cache, but the single COMMIT marker (and one fsync) is written
 only when COMMIT runs.  ROLLBACK restores pager cache, page count,
-catalog, and B+ tree roots to the state captured at BEGIN.
+catalog (including free-list head), and B+ tree roots to the state
+captured at BEGIN.
 """
 
 import struct
 import threading
 from typing import Any
 
-from pagedb_core.btree import BPlusTree
+from pagedb_core.btree import BPlusTree, FreePageList
 from pagedb_core.errors import (
     DuplicateTableError,
     SQLSyntaxError,
@@ -69,9 +74,12 @@ class Database:
             self.pager = Pager(path)
             self.tables: dict[str, TableInfo] = {}
             self.trees: dict[str, BPlusTree] = {}
+            # Shared by every SQL table tree; head persisted in the catalog.
+            self.free_list = FreePageList(self.pager, head=0)
 
             # Catalog snapshot taken at BEGIN (restored on ROLLBACK).
             self._txn_tables: dict[str, TableInfo] | None = None
+            self._txn_free_head: int | None = None
 
             # Brand-new file: only page 0 exists.  Allocate the catalog page.
             header = self.pager.read_page(0)
@@ -141,6 +149,7 @@ class Database:
             self.tables.clear()
             self.trees.clear()
             self._txn_tables = None
+            self._txn_free_head = None
             if getattr(self, "_file_lock", None) is not None:
                 self._file_lock.release()
 
@@ -166,8 +175,8 @@ class Database:
             raise TransactionError(
                 "Already in a transaction (nested BEGIN is not supported)"
             )
-        # Snapshot catalog so ROLLBACK can restore table list + roots
-        # and row counts (planner estimates must match after ROLLBACK).
+        # Snapshot catalog so ROLLBACK can restore table list + roots,
+        # row counts (planner estimates), and the shared free-list head.
         self._txn_tables = {
             name: TableInfo(
                 info.name,
@@ -177,6 +186,7 @@ class Database:
             )
             for name, info in self.tables.items()
         }
+        self._txn_free_head = self.free_list.head
         self.pager.begin_transaction()
 
     def _commit(self) -> None:
@@ -185,13 +195,14 @@ class Database:
             raise TransactionError("No transaction in progress (COMMIT without BEGIN)")
         self.pager.commit_transaction()
         self._txn_tables = None
+        self._txn_free_head = None
 
     def _rollback(self) -> None:
         """
         Undo everything since BEGIN.
 
         1. Restore pager cache + page_count + truncate WAL.
-        2. Restore catalog (tables / trees) from the BEGIN snapshot.
+        2. Restore catalog (tables / trees / free-list head) from BEGIN.
         """
         if not self.pager.in_transaction:
             raise TransactionError(
@@ -200,10 +211,13 @@ class Database:
         self.pager.rollback_transaction()
         self._restore_catalog_snapshot()
         self._txn_tables = None
+        self._txn_free_head = None
 
     def _restore_catalog_snapshot(self) -> None:
-        """Rebuild self.tables / self.trees from the BEGIN snapshot."""
+        """Rebuild self.tables / self.trees / free_list from the BEGIN snapshot."""
         assert self._txn_tables is not None
+        assert self._txn_free_head is not None
+        self.free_list.head = self._txn_free_head
         self.tables.clear()
         self.trees.clear()
         for name, info in self._txn_tables.items():
@@ -215,7 +229,9 @@ class Database:
             )
             self.tables[name] = restored
             # Re-attach trees at the old root so in-memory roots match disk.
-            self.trees[name] = BPlusTree.attach(self.pager, restored.root_page)
+            self.trees[name] = BPlusTree.attach(
+                self.pager, restored.root_page, free_list=self.free_list
+            )
 
     # ------------------------------------------------------------------
     # CREATE TABLE
@@ -233,7 +249,7 @@ class Database:
                 "First column must be INT (it is the primary key)"
             )
 
-        tree = BPlusTree.create_new_tree(self.pager)
+        tree = BPlusTree.create_new_tree(self.pager, free_list=self.free_list)
         info = TableInfo(
             stmt.name, list(stmt.columns), tree.root, row_count=0
         )
@@ -246,7 +262,8 @@ class Database:
         Persist catalog fields after a mutation.
 
         Updates the root page number if a split/merge moved it, and always
-        rewrites the catalog so row_count changes are durable too.
+        rewrites the catalog so row_count and the shared free-list head
+        stay durable too.
         """
         info = self.tables[table_name]
         tree = self.trees[table_name]
@@ -259,14 +276,15 @@ class Database:
 
     def _write_catalog(self) -> None:
         """
-        Serialize every table schema + root page into CATALOG_PAGE.
+        Serialize free-list head + every table schema into CATALOG_PAGE.
 
-        Layout (packed sequentially):
-            magic          8 bytes   PGCAT001
-            num_tables     uint16
+        Layout (packed sequentially, format version 5+):
+            magic           8 bytes   PGCAT001
+            free_list_head  uint32    (0 = none)
+            num_tables      uint16
             for each table:
                 root_page  uint32
-                row_count  uint32   (format version 4+)
+                row_count  uint32
                 name_len   uint8
                 name       bytes
                 num_cols   uint8
@@ -280,6 +298,9 @@ class Database:
 
         buf[offset : offset + 8] = CATALOG_MAGIC
         offset += 8
+
+        struct.pack_into("<I", buf, offset, self.free_list.head)
+        offset += 4
 
         struct.pack_into("<H", buf, offset, len(self.tables))
         offset += 2
@@ -325,7 +346,7 @@ class Database:
         self.pager.write_page(CATALOG_PAGE, bytes(buf))
 
     def _load_catalog(self) -> None:
-        """Rebuild self.tables / self.trees from the catalog page."""
+        """Rebuild free_list / self.tables / self.trees from the catalog page."""
         page = self.pager.read_page(CATALOG_PAGE)
         if page[:8] != CATALOG_MAGIC:
             raise SQLSyntaxError(
@@ -334,6 +355,10 @@ class Database:
             )
 
         offset = 8
+        (free_head,) = struct.unpack_from("<I", page, offset)
+        offset += 4
+        self.free_list.head = free_head
+
         (num_tables,) = struct.unpack_from("<H", page, offset)
         offset += 2
 
@@ -366,4 +391,6 @@ class Database:
 
             info = TableInfo(name, columns, root_page, row_count)
             self.tables[name] = info
-            self.trees[name] = BPlusTree.attach(self.pager, root_page)
+            self.trees[name] = BPlusTree.attach(
+                self.pager, root_page, free_list=self.free_list
+            )

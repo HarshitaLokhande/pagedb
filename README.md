@@ -195,16 +195,14 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 - **No updating the primary key** — `UPDATE ... SET id = ...` is rejected; change
   non-key columns only. To “move” a key, delete the old row and insert a new one.
 - **No old-file compatibility** — the file header carries a format version
-  (currently 4, which stores per-table row counts in the catalog). Older files
-  are rejected with “unsupported file format version”.
+  (currently 5, which stores a database-wide free-list head in the catalog).
+  Older files are rejected with “unsupported file format version”.
 - **DELETE / UPDATE need a WHERE** — bare `DELETE FROM t` / `UPDATE t SET ...`
   without `WHERE` is not supported. `EXPLAIN` only wraps `SELECT` / `UPDATE` /
   `DELETE`.
-- **SQL tree free pages** — B+ tree delete rebalances and can free pages for
-  standalone trees; catalog-owned SQL tables do not yet reuse freed pages
-  (pages may leak until a later free-list wiring).
 - **One table per tree** — each table owns its own B+ tree; the catalog on page 1
-  remembers schemas, root pages, and row counts.
+  remembers schemas, root pages, row counts, and the shared free-list head so
+  pages freed by any table can be reused by any.
 - **Single-threaded** — no concurrent connections or locking protocol.
 - **No nested transactions** — a second `BEGIN` (or `COMMIT`/`ROLLBACK`
   without `BEGIN`) raises `TransactionError`.

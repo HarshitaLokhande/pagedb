@@ -6,15 +6,18 @@ for stdin.  Instead we check table formatting, meta-commands, SQL buffering,
 and that SQL errors become messages instead of uncaught exceptions.
 """
 
+import io
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from pagedb_core.cli import (
     append_sql_line,
     format_result,
     format_select_table,
     handle_dot_command,
+    main,
     run_statement,
 )
 from pagedb_core.database import Database
@@ -227,6 +230,38 @@ class TestRunStatement(unittest.TestCase):
     def test_syntax_error_is_message(self):
         msg = run_statement(self.db, "SELEC * FROM users;")
         self.assertRegex(msg.lower(), r"error|syntax")
+
+
+class TestCliMainLocked(unittest.TestCase):
+    """CLI start-up must report a locked database without a traceback."""
+
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        os.remove(self.path)
+        self.holder = Database(self.path)
+
+    def tearDown(self):
+        self.holder.close()
+        for suffix in ("", "-wal", "-lock"):
+            p = self.path + suffix
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+    def test_main_locked_prints_friendly_error_no_traceback(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+            code = main([self.path])
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertNotEqual(code, 0)
+        self.assertIn("locked", combined.lower())
+        self.assertIn("error:", combined.lower())
+        self.assertNotIn("traceback", combined.lower())
+        self.assertEqual(combined.strip().count("\n"), 0)
 
 
 if __name__ == "__main__":

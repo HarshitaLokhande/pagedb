@@ -15,7 +15,7 @@ import sys
 from typing import Any, Optional
 
 from pagedb_core.database import Database
-from pagedb_core.errors import PageDBError
+from pagedb_core.errors import DatabaseLockedError, PageDBError
 
 PROMPT = "pagedb> "
 CONTINUE_PROMPT = "   ...> "
@@ -233,7 +233,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    db = Database(args.database)
+    try:
+        db = Database(args.database)
+    except DatabaseLockedError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     try:
         repl(db)
     finally:
