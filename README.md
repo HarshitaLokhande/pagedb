@@ -36,7 +36,7 @@ It is a learning project. It is not fast and not meant for production.
 **Tools**
 - Query planner and EXPLAIN, which shows the access method a query really uses
 - Command-line shell
-- Web UI with a live B+ tree drawing and 5 themes
+- Web UI with a live B+ tree drawing, 5 themes, reset database, and query history
 
 ## How the pieces fit
 
@@ -89,7 +89,7 @@ Web UI:
 ```
 python -m pagedb_core.web mydb.db
 ```
-Open http://127.0.0.1:5000. The "Load sample data" button adds 300 rows so you can watch the tree split.
+Open http://127.0.0.1:5000. The "Load sample data" button adds 300 rows so you can watch the tree split. "Reset database" drops every table through the normal DROP path (refused while a transaction is open). The page also keeps the last 50 statements you ran so you can click one back into the SQL box.
 
 ## Example
 
@@ -107,7 +107,7 @@ After I create the index, the planner picks it on its own.
 
 ## Tests
 
-There are 468 tests: 449 quick and 19 slow.
+There are 471 tests: 452 quick and 19 slow.
 
 ```
 python -m pytest -m "not slow"     # quick, about 30 seconds
