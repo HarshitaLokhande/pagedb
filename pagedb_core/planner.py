@@ -58,6 +58,7 @@ from pagedb_core.parser import (
     WhereExpr,
     aggregate_label,
     format_where_expr,
+    select_item_label,
 )
 
 # TableInfo / IndexInfo live in executor.py; we only need a few fields
@@ -844,6 +845,8 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
                         aggregate=None,
                         alias=it.alias,
                         subquery=it.subquery,
+                        is_literal=it.is_literal,
+                        literal=it.literal,
                     )
                 )
             elif it.aggregate is not None and it.aggregate.column is not None:
@@ -864,6 +867,8 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
                         ),
                         alias=it.alias,
                         subquery=it.subquery,
+                        is_literal=it.is_literal,
+                        literal=it.literal,
                     )
                 )
             else:
@@ -1565,8 +1570,7 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
                         alias=item.alias,
                     )
                 )
-            else:
-                assert item.column is not None
+            elif item.column is not None:
                 new_select_items.append(
                     SelectItem(
                         column=_rewrite_col_ref(
@@ -1575,6 +1579,9 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
                         alias=item.alias,
                     )
                 )
+            else:
+                # Literal or scalar subquery — keep as-is.
+                new_select_items.append(item)
     new_aggregate = None
     if stmt.aggregate is not None:
         agg = stmt.aggregate
@@ -1722,16 +1729,10 @@ def _join_output_names(
     stmt: Select, scope: list[tuple[str, str, object]]
 ) -> list[str]:
     if stmt.select_items is not None:
-        names: list[str] = []
-        for item in stmt.select_items:
-            if item.alias is not None:
-                names.append(item.alias)
-            elif item.aggregate is not None:
-                names.append(aggregate_label(item.aggregate))
-            else:
-                assert item.column is not None
-                names.append(_bare_output_name(item.column))
-        return names
+        return [
+            select_item_label(item, bare_column=True)
+            for item in stmt.select_items
+        ]
     if stmt.aggregate is not None:
         return [aggregate_label(stmt.aggregate)]
     if stmt.select_list is not None:
@@ -1846,18 +1847,7 @@ def _validate_group_by(stmt: Select, info) -> None:
 
 def _select_output_names(stmt: Select, info) -> list[str]:
     if stmt.select_items is not None:
-        names: list[str] = []
-        for item in stmt.select_items:
-            if item.alias is not None:
-                names.append(item.alias)
-            elif item.aggregate is not None:
-                names.append(aggregate_label(item.aggregate))
-            elif item.subquery is not None:
-                names.append("(subquery)")
-            else:
-                assert item.column is not None
-                names.append(item.column)
-        return names
+        return [select_item_label(item) for item in stmt.select_items]
     if stmt.aggregate is not None:
         return [aggregate_label(stmt.aggregate)]
     if stmt.select_list is not None:
@@ -1909,17 +1899,10 @@ def _resolve_order_source_column(
     """Map an ORDER BY name/alias to a base table column when possible."""
     if stmt.select_items is not None:
         for item in stmt.select_items:
-            label = (
-                item.alias
-                if item.alias is not None
-                else (
-                    aggregate_label(item.aggregate)
-                    if item.aggregate is not None
-                    else item.column
-                )
-            )
-            if label == name:
-                if item.aggregate is not None:
+            if select_item_label(item) == name:
+                if item.aggregate is not None or item.is_literal:
+                    return None
+                if item.subquery is not None:
                     return None
                 return item.column
     if stmt.select_list is not None:

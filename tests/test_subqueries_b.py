@@ -502,6 +502,168 @@ class TestNestingJoinsRollback(_DbTest):
 
 
 # ---------------------------------------------------------------------------
+# SELECT literals (EXISTS / NOT EXISTS and normal SELECT lists)
+# ---------------------------------------------------------------------------
+
+
+class TestSelectLiterals(_DbTest):
+    def _seed(self):
+        self.db.execute("CREATE TABLE users (id INT, name TEXT)")
+        self.db.execute(
+            "CREATE TABLE orders (id INT, user_id INT)"
+        )
+        self.db.execute(
+            "INSERT INTO users VALUES (1, 'Ada'), (2, 'Bob'), (3, 'Cid')"
+        )
+        self.db.execute(
+            "INSERT INTO orders VALUES (10, 1), (11, 3)"
+        )
+
+    def test_parse_select_literal_items(self):
+        stmt = parse(tokenize("SELECT 1, 'x', NULL, TRUE, FALSE FROM t"))
+        self.assertIsInstance(stmt, Select)
+        self.assertIsNotNone(stmt.select_items)
+        items = stmt.select_items
+        assert items is not None
+        self.assertEqual(len(items), 5)
+        self.assertTrue(items[0].is_literal)
+        self.assertEqual(items[0].literal, 1)
+        self.assertTrue(items[1].is_literal)
+        self.assertEqual(items[1].literal, "x")
+        self.assertTrue(items[2].is_literal)
+        self.assertIsNone(items[2].literal)
+        self.assertEqual(items[3].literal, True)
+        self.assertEqual(items[4].literal, False)
+
+    def test_exists_select_1(self):
+        self._seed()
+        rows = self.db.execute(
+            "SELECT name FROM users WHERE EXISTS ("
+            "  SELECT 1 FROM orders o WHERE o.user_id = 1"
+            ") ORDER BY name"
+        )["rows"]
+        self.assertEqual(rows, [("Ada",), ("Bob",), ("Cid",)])
+
+    def test_exists_select_string_literal(self):
+        self._seed()
+        rows = self.db.execute(
+            "SELECT name FROM users WHERE EXISTS ("
+            "  SELECT 'x' FROM orders WHERE user_id = 1"
+            ") ORDER BY name"
+        )["rows"]
+        self.assertEqual(rows, [("Ada",), ("Bob",), ("Cid",)])
+
+    def test_exists_select_null_literal(self):
+        self._seed()
+        rows = self.db.execute(
+            "SELECT name FROM users WHERE EXISTS ("
+            "  SELECT NULL FROM orders WHERE user_id = 1"
+            ") ORDER BY name"
+        )["rows"]
+        self.assertEqual(rows, [("Ada",), ("Bob",), ("Cid",)])
+
+    def test_not_exists_select_1(self):
+        self._seed()
+        rows = self.db.execute(
+            "SELECT name FROM users WHERE NOT EXISTS ("
+            "  SELECT 1 FROM orders WHERE user_id = 99"
+            ") ORDER BY name"
+        )["rows"]
+        self.assertEqual(rows, [("Ada",), ("Bob",), ("Cid",)])
+
+    def test_correlated_exists_select_1(self):
+        self._seed()
+        rows = self.db.execute(
+            "SELECT name FROM users u WHERE EXISTS ("
+            "  SELECT 1 FROM orders o WHERE o.user_id = u.id"
+            ") ORDER BY name"
+        )["rows"]
+        self.assertEqual(rows, [("Ada",), ("Cid",)])
+
+    def test_correlated_not_exists_select_1(self):
+        self._seed()
+        rows = self.db.execute(
+            "SELECT name FROM users u WHERE NOT EXISTS ("
+            "  SELECT 1 FROM orders o WHERE o.user_id = u.id"
+            ") ORDER BY name"
+        )["rows"]
+        self.assertEqual(rows, [("Bob",)])
+
+    def test_correlated_exists_select_1_with_and_without_index(self):
+        self._seed()
+        sql = (
+            "SELECT name FROM users u WHERE EXISTS ("
+            "  SELECT 1 FROM orders o WHERE o.user_id = u.id"
+            ") ORDER BY name"
+        )
+        no_idx = self.db.execute(sql)["rows"]
+        self.db.close()
+        _cleanup(self.path)
+        fd, self.path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        os.remove(self.path)
+        self.db = Database(self.path)
+        self.db.execute("CREATE TABLE users (id INT, name TEXT)")
+        self.db.execute(
+            "CREATE TABLE orders (id INT, user_id INT)"
+        )
+        self.db.execute(
+            "CREATE INDEX idx_orders_uid ON orders (user_id)"
+        )
+        self.db.execute(
+            "INSERT INTO users VALUES (1, 'Ada'), (2, 'Bob'), (3, 'Cid')"
+        )
+        self.db.execute(
+            "INSERT INTO orders VALUES (10, 1), (11, 3)"
+        )
+        with_idx = self.db.execute(sql)["rows"]
+        self.assertEqual(no_idx, with_idx)
+        self.assertEqual(no_idx, [("Ada",), ("Cid",)])
+
+        result = self.db.execute(
+            "EXPLAIN SELECT name FROM users u WHERE EXISTS ("
+            "  SELECT 1 FROM orders o WHERE o.user_id = u.id"
+            ")"
+        )
+        text = "\n".join(result["lines"])
+        self.assertIn("correlated, per outer row", text)
+        self.assertIn(INDEX_LOOKUP, text)
+        self.assertEqual(
+            result["plan"].subqueries[0].plan.access_method, INDEX_LOOKUP
+        )
+        self.assertEqual(result["lines"], format_plan_lines(result["plan"]))
+
+    def test_explain_exists_select_1_full_scan(self):
+        self._seed()
+        result = self.db.execute(
+            "EXPLAIN SELECT name FROM users u WHERE EXISTS ("
+            "  SELECT 1 FROM orders o WHERE o.user_id = u.id"
+            ")"
+        )
+        text = "\n".join(result["lines"])
+        self.assertIn("correlated, per outer row", text)
+        self.assertEqual(
+            result["plan"].subqueries[0].plan.access_method,
+            FULL_TABLE_SCAN,
+        )
+
+    def test_normal_select_literals_and_alias(self):
+        self._seed()
+        res = self.db.execute(
+            "SELECT 1, 'x' AS label, NULL, TRUE, FALSE, name "
+            "FROM users WHERE id = 1"
+        )
+        self.assertEqual(
+            res["columns"],
+            ["1", "label", "NULL", "TRUE", "FALSE", "name"],
+        )
+        self.assertEqual(
+            res["rows"],
+            [(1, "x", None, True, False, "Ada")],
+        )
+
+
+# ---------------------------------------------------------------------------
 # Randomized reference
 # ---------------------------------------------------------------------------
 

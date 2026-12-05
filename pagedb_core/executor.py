@@ -73,6 +73,7 @@ from pagedb_core.parser import (
     Update,
     WhereExpr,
     aggregate_label,
+    select_item_label,
 )
 from pagedb_core.planner import (
     FULL_TABLE_SCAN,
@@ -1065,29 +1066,21 @@ def _project_rows(
 ) -> tuple[list[str], list[tuple]]:
     """Project SELECT list / select_items (including scalar subqueries)."""
     items = plan.select_items if plan.select_items is not None else None
-    if items is not None and any(
-        it.subquery is not None or it.aggregate is not None for it in items
-    ):
-        # Plain + scalar-subquery projection (no GROUP BY).
+    if items is not None:
+        # Plain columns / literals / scalar subqueries (no GROUP BY).
         if any(it.aggregate is not None for it in items):
             # Aggregates go through the group path; should not land here.
             raise SQLSyntaxError(
                 "Internal error: aggregate select_items in plain project"
             )
-        out_cols: list[str] = []
+        out_cols = [select_item_label(item) for item in items]
         projected: list[tuple] = []
-        for item in items:
-            if item.alias is not None:
-                out_cols.append(item.alias)
-            elif item.subquery is not None:
-                out_cols.append("(subquery)")
-            else:
-                assert item.column is not None
-                out_cols.append(item.column)
         for row in rows:
             vals: list = []
             for item in items:
-                if item.subquery is not None:
+                if item.is_literal:
+                    vals.append(item.literal)
+                elif item.subquery is not None:
                     sq = subq_map.get(id(item.subquery))
                     if sq is None or not sq.cached:
                         raise SQLSyntaxError(
@@ -1100,22 +1093,8 @@ def _project_rows(
             projected.append(tuple(vals))
         return out_cols, projected
 
-    if stmt.select_list is None and items is None:
+    if stmt.select_list is None:
         return list(info.col_names), rows
-
-    if items is not None:
-        # select_items that are only plain columns (e.g. aliased aggs already
-        # handled elsewhere) — treat like a column list.
-        out_cols = []
-        indices = []
-        for item in items:
-            assert item.column is not None
-            indices.append(info.col_names.index(item.column))
-            out_cols.append(
-                item.alias if item.alias is not None else item.column
-            )
-        projected = [tuple(row[i] for i in indices) for row in rows]
-        return out_cols, projected
 
     assert stmt.select_list is not None
     out_cols = []
@@ -1555,20 +1534,20 @@ def _project_join_rows(
     if stmt.select_items is not None:
         # Should be handled by group path; plain items only.
         items = [it for it in stmt.select_items if it.aggregate is None]
-        out_cols = []
-        indices = []
-        for it in items:
-            assert it.column is not None
-            indices.append(shim.col_names.index(it.column))
-            out_cols.append(
-                it.alias
-                if it.alias is not None
-                else _bare_output_name(it.column)
-            )
-        return (
-            [tuple(row[i] for i in indices) for row in rows],
-            out_cols,
-        )
+        out_cols = [
+            select_item_label(it, bare_column=True) for it in items
+        ]
+        projected: list[tuple] = []
+        for row in rows:
+            vals: list = []
+            for it in items:
+                if it.is_literal:
+                    vals.append(it.literal)
+                else:
+                    assert it.column is not None
+                    vals.append(row[shim.col_names.index(it.column)])
+            projected.append(tuple(vals))
+        return projected, out_cols
 
     assert stmt.select_list is not None
     out_cols = []
@@ -1660,15 +1639,9 @@ def _exec_group_from_rows(
             for st, agg in zip(groups[key], agg_list):
                 _agg_state_feed(info, st, agg, row)
 
-    out_cols: list[str] = []
-    for item in items:
-        if item.alias is not None:
-            out_cols.append(item.alias)
-        elif item.aggregate is not None:
-            out_cols.append(aggregate_label(item.aggregate))
-        else:
-            assert item.column is not None
-            out_cols.append(_bare_output_name(item.column))
+    out_cols: list[str] = [
+        select_item_label(item, bare_column=True) for item in items
+    ]
 
     result_rows: list[tuple] = []
     having_names: list[str] = []
@@ -1676,15 +1649,7 @@ def _exec_group_from_rows(
         if col not in having_names:
             having_names.append(col)
     for item in items:
-        label = (
-            item.alias
-            if item.alias is not None
-            else (
-                aggregate_label(item.aggregate)
-                if item.aggregate is not None
-                else _bare_output_name(item.column or "")
-            )
-        )
+        label = select_item_label(item, bare_column=True)
         if label not in having_names:
             having_names.append(label)
         if item.aggregate is not None:
@@ -1716,6 +1681,11 @@ def _exec_group_from_rows(
                 out_row_vals.append(val)
                 having_map[label] = val
                 having_map[aggregate_label(item.aggregate)] = val
+            elif item.is_literal:
+                val = item.literal
+                out_row_vals.append(val)
+                label = select_item_label(item, bare_column=True)
+                having_map[label] = val
             else:
                 assert item.column is not None
                 gidx = group_cols.index(item.column)
@@ -2028,15 +1998,7 @@ def _exec_group_select(
                 _agg_state_feed(info, st, agg, row)
 
     # Build output column names and rows.
-    out_cols: list[str] = []
-    for item in items:
-        if item.alias is not None:
-            out_cols.append(item.alias)
-        elif item.aggregate is not None:
-            out_cols.append(aggregate_label(item.aggregate))
-        else:
-            assert item.column is not None
-            out_cols.append(item.column)
+    out_cols: list[str] = [select_item_label(item) for item in items]
 
     result_rows: list[tuple] = []
     having_names: list[str] = []
@@ -2045,16 +2007,7 @@ def _exec_group_select(
         if col not in having_names:
             having_names.append(col)
     for item in items:
-        label = (
-            item.alias
-            if item.alias is not None
-            else (
-                aggregate_label(item.aggregate)
-                if item.aggregate is not None
-                else item.column
-            )
-        )
-        assert label is not None
+        label = select_item_label(item)
         if label not in having_names:
             having_names.append(label)
         if item.aggregate is not None:
@@ -2081,6 +2034,10 @@ def _exec_group_select(
                 out_row_vals.append(val)
                 having_map[label] = val
                 having_map[aggregate_label(item.aggregate)] = val
+            elif item.is_literal:
+                val = item.literal
+                out_row_vals.append(val)
+                having_map[select_item_label(item)] = val
             else:
                 assert item.column is not None
                 gidx = group_cols.index(item.column)

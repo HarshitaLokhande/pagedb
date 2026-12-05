@@ -20,12 +20,13 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
   `IS NULL` / `IS NOT NULL` and SQL-style unknown comparisons
 - **Constraints** — `NOT NULL`, `DEFAULT <literal>`, `UNIQUE` (auto
   secondary index `uq_table_column`); PK is implicitly NOT NULL + unique
-- **SELECT extras** — column lists and `AS` aliases, `DISTINCT`,
-  `ORDER BY` (ASC/DESC, NULLs first for ASC; aliases and aggregate
-  expressions), `LIMIT`, `GROUP BY` / `HAVING`, aggregates
-  (`COUNT(*)` / `COUNT(col)` / `COUNT(DISTINCT col)`, `MIN`, `MAX`,
-  `SUM`, `AVG`; column aggregates ignore NULL; empty `SUM`/`AVG` → NULL),
-  scalar subqueries in the select list
+- **SELECT extras** — column lists and `AS` aliases, literal constants
+  (`1`, `'x'`, `NULL`, `TRUE` / `FALSE`; output name is the literal or
+  its alias), `DISTINCT`, `ORDER BY` (ASC/DESC, NULLs first for ASC;
+  aliases and aggregate expressions), `LIMIT`, `GROUP BY` / `HAVING`,
+  aggregates (`COUNT(*)` / `COUNT(col)` / `COUNT(DISTINCT col)`, `MIN`,
+  `MAX`, `SUM`, `AVG`; column aggregates ignore NULL; empty `SUM`/`AVG`
+  → NULL), scalar subqueries in the select list
 - **JOINs** — `INNER JOIN` / `JOIN` and `LEFT JOIN` with `ON`, table
   aliases, qualified columns (`u.name`), ambiguous-column errors;
   chains of up to 3 joins. Planner picks `INDEX_NESTED_LOOP` (PK /
@@ -44,14 +45,15 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 - **Subqueries** — scalar `(SELECT …)` in WHERE, the SELECT list, and
   HAVING (one column; >1 row → error; 0 rows → NULL); `IN` / `NOT IN
   (SELECT …)` with SQL NULL semantics; `EXISTS` / `NOT EXISTS`
-  (true if any row; stop at first; NULLs do not matter). Uncorrelated
-  subqueries run once and are cached; correlated ones (inner WHERE may
-  reference outer `table.col` / alias) run per outer row. Equality on
-  an inner PK or secondary index uses `PK_POINT_LOOKUP` /
-  `INDEX_LOOKUP`. Works in SELECT / UPDATE / DELETE (match rows first,
-  then modify). `EXPLAIN` marks each subquery `uncorrelated, cached`
-  or `correlated, per outer row` with its access method (same plan
-  object)
+  (true if any row; stop at first; select-list value ignored, so
+  `SELECT 1` / `SELECT NULL` / etc. are fine; NULLs do not matter).
+  Uncorrelated subqueries run once and are cached; correlated ones
+  (inner WHERE may reference outer `table.col` / alias) run per outer
+  row. Equality on an inner PK or secondary index uses
+  `PK_POINT_LOOKUP` / `INDEX_LOOKUP`. Works in SELECT / UPDATE / DELETE
+  (match rows first, then modify). `EXPLAIN` marks each subquery
+  `uncorrelated, cached` or `correlated, per outer row` with its
+  access method (same plan object)
 - **Secondary indexes** — hash+PK packed keys in a separate B+ tree per
   indexed column; equality `INDEX_LOOKUP` with collision re-check
 - **WAL** — log pages before writing the main file; redo on open; one

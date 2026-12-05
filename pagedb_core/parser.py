@@ -9,7 +9,8 @@ Supported shapes (keywords already uppercased by the tokenizer):
     DROP INDEX name
     ALTER TABLE name ADD COLUMN col TYPE [constraints]
     INSERT INTO name [(col, ...)] VALUES (v1, ...), (v2, ...), ...
-    SELECT [DISTINCT] * | col [AS alias], ... FROM name [alias]
+    SELECT [DISTINCT] * | col [AS alias] | literal [AS alias], ...
+        FROM name [alias]
     SELECT * FROM name WHERE <expr>
     SELECT ... FROM t1 [a] JOIN t2 [b] ON <cond> ...
     SELECT COUNT(*) / COUNT([DISTINCT] col) / MIN / MAX / SUM / AVG
@@ -249,12 +250,15 @@ class Aggregate:
 
 @dataclass
 class SelectItem:
-    """One SELECT projection: column, aggregate, or scalar subquery."""
+    """One SELECT projection: column, aggregate, scalar subquery, or literal."""
 
     column: Optional[str] = None
     aggregate: Optional[Aggregate] = None
     alias: Optional[str] = None
     subquery: Optional["Select"] = None
+    # When True, `literal` is the constant (None means SQL NULL).
+    is_literal: bool = False
+    literal: LiteralValue = None
 
 
 @dataclass
@@ -722,6 +726,27 @@ def aggregate_label(agg: Aggregate) -> str:
     return f"{agg.func}({agg.column})"
 
 
+def select_item_label(item: SelectItem, *, bare_column: bool = False) -> str:
+    """
+    Output / ORDER BY name for one SelectItem.
+
+    When bare_column is True, strip a qualifier from a column ref
+    (used by join projection).
+    """
+    if item.alias is not None:
+        return item.alias
+    if item.aggregate is not None:
+        return aggregate_label(item.aggregate)
+    if item.subquery is not None:
+        return "(subquery)"
+    if item.is_literal:
+        return _format_lit(item.literal)
+    assert item.column is not None
+    if bare_column and "." in item.column:
+        return item.column.split(".", 1)[1]
+    return item.column
+
+
 def _parse_select(cur: _Cursor) -> Select:
     cur.expect_keyword("SELECT")
 
@@ -759,8 +784,11 @@ def _parse_select(cur: _Cursor) -> Select:
                 select_items = items
         elif len(aggs) > 1 and not plain:
             select_items = items
-        elif any(it.subquery is not None for it in items):
-            # Scalar subquery in the SELECT list — keep SelectItem form.
+        elif any(
+            it.subquery is not None or it.is_literal for it in items
+        ):
+            # Scalar subquery / literal in the SELECT list — keep
+            # SelectItem form (select_list is column tuples only).
             select_items = items
         else:
             select_list = [(it.column or "", it.alias) for it in plain]
@@ -810,9 +838,12 @@ def _parse_select(cur: _Cursor) -> Select:
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "LIMIT":
         limit = _parse_limit(cur)
 
-    # Mixed columns + aggregates need GROUP BY.
+    # Mixed columns + aggregates need GROUP BY (literals are constants).
     if select_items is not None:
-        has_plain = any(it.aggregate is None for it in select_items)
+        has_plain = any(
+            it.aggregate is None and not it.is_literal
+            for it in select_items
+        )
         has_agg = any(it.aggregate is not None for it in select_items)
         if has_plain and has_agg and group_by is None:
             raise SQLSyntaxError(
@@ -948,13 +979,32 @@ def _parse_one_select_item(cur: _Cursor) -> SelectItem:
         alias = _parse_optional_alias(cur)
         return SelectItem(subquery=sub, alias=alias)
 
+    if _peek_literal_token(cur):
+        lit = _parse_literal(cur)
+        alias = _parse_optional_alias(cur)
+        return SelectItem(is_literal=True, literal=lit, alias=alias)
+
     if nxt is None or nxt.kind != "IDENT":
         raise SQLSyntaxError(
-            "SELECT needs * , an aggregate, a subquery, or a column list"
+            "SELECT needs * , an aggregate, a subquery, "
+            "a literal, or a column list"
         )
     col = _parse_column_ref(cur)
     alias = _parse_optional_alias(cur)
     return SelectItem(column=col, alias=alias)
+
+
+def _peek_literal_token(cur: _Cursor) -> bool:
+    """True when the next token can start a SELECT-list literal."""
+    nxt = cur.peek()
+    if nxt is None:
+        return False
+    if nxt.kind in ("NUMBER", "FLOAT", "STRING"):
+        return True
+    return (
+        nxt.kind == "KEYWORD"
+        and nxt.value in ("NULL", "TRUE", "FALSE")
+    )
 
 
 def _peek_subquery(cur: _Cursor) -> bool:
