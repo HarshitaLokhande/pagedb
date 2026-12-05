@@ -9,6 +9,7 @@ Supported shapes (keywords already uppercased by the tokenizer):
     INSERT INTO name VALUES (v1, v2, ...)
     SELECT * FROM name
     SELECT * FROM name WHERE col = value
+    SELECT * FROM name WHERE col = v AND other = w
     SELECT * FROM name WHERE col >= a AND col <= b
     SELECT * FROM name [WHERE ...] [ORDER BY col [ASC|DESC]] [LIMIT n]
     SELECT COUNT(*) / MIN(col) / MAX(col) FROM name [WHERE ...]
@@ -74,6 +75,13 @@ class RangeWhere:
 
 
 @dataclass
+class AndWhere:
+    """Several equality predicates joined by AND (col = v AND ...)."""
+
+    conditions: list[EqualWhere]
+
+
+@dataclass
 class OrderBy:
     """ORDER BY column [ASC|DESC] — direction is always 'ASC' or 'DESC'."""
 
@@ -94,10 +102,14 @@ class Aggregate:
     column: Optional[str]
 
 
+# WHERE shapes the planner / executor understand.
+WhereClause = Union[EqualWhere, RangeWhere, AndWhere]
+
+
 @dataclass
 class Select:
     table: str
-    where: Optional[Union[EqualWhere, RangeWhere]]
+    where: Optional[WhereClause]
     # None means SELECT *; otherwise exactly one aggregate (no mixing).
     aggregate: Optional[Aggregate] = None
     order_by: Optional[OrderBy] = None
@@ -109,7 +121,7 @@ class Delete:
     """DELETE FROM table WHERE ... — where is required."""
 
     table: str
-    where: Union[EqualWhere, RangeWhere]
+    where: WhereClause
 
 
 @dataclass
@@ -118,7 +130,7 @@ class Update:
 
     table: str
     assignments: list[tuple[str, Union[int, str]]]  # [(col, value), ...]
-    where: Union[EqualWhere, RangeWhere]
+    where: WhereClause
 
 
 @dataclass
@@ -424,7 +436,7 @@ def _parse_select(cur: _Cursor) -> Select:
     table = cur.expect("IDENT").value
     assert isinstance(table, str)
 
-    where: Optional[Union[EqualWhere, RangeWhere]] = None
+    where: Optional[WhereClause] = None
     nxt = cur.peek()
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "WHERE":
         where = _parse_where(cur)
@@ -551,17 +563,34 @@ def _parse_update(cur: _Cursor) -> Update:
     return Update(table=table, assignments=assignments, where=where)
 
 
-def _parse_where(cur: _Cursor) -> Union[EqualWhere, RangeWhere]:
+def _parse_where(cur: _Cursor) -> WhereClause:
     cur.expect_keyword("WHERE")
     col = cur.expect("IDENT").value
     assert isinstance(col, str)
 
     op = cur.expect("OP").value
 
-    # Equality: col = value
+    # Equality: col = value [AND col2 = value2 ...]
     if op == "=":
         value = _parse_literal(cur)
-        return EqualWhere(column=col, value=value)
+        conditions = [EqualWhere(column=col, value=value)]
+        while True:
+            nxt = cur.peek()
+            if (
+                nxt is None
+                or nxt.kind != "KEYWORD"
+                or nxt.value != "AND"
+            ):
+                break
+            cur.expect_keyword("AND")
+            col_n = cur.expect("IDENT").value
+            assert isinstance(col_n, str)
+            cur.expect("OP", "=")
+            val_n = _parse_literal(cur)
+            conditions.append(EqualWhere(column=col_n, value=val_n))
+        if len(conditions) == 1:
+            return conditions[0]
+        return AndWhere(conditions=conditions)
 
     # Range: col >= low AND col <= high  (same column both sides)
     if op == ">=":

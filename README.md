@@ -43,8 +43,9 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 |-------|------|
 | **CLI** | Interactive SQL shell |
 | **Web UI** | Single-page Flask UI: run SQL, show results / EXPLAIN, draw the B+ tree as SVG |
-| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `INSERT` / `SELECT` / `DELETE` / `UPDATE` / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
-| **Planner** | Rule-based access path (`PK_POINT_LOOKUP`, `PK_RANGE_SCAN`, `FULL_TABLE_SCAN`); powers `EXPLAIN` and the executor |
+| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `CREATE INDEX` / `DROP INDEX` / `INSERT` / `SELECT` / `DELETE` / `UPDATE` / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Planner** | Rule-based access path (`PK_POINT_LOOKUP`, `PK_RANGE_SCAN`, `INDEX_LOOKUP`, `FULL_TABLE_SCAN`); powers `EXPLAIN` and the executor |
+| **Secondary indexes** | Hash+PK packed keys in a separate B+ tree per indexed column; equality `INDEX_LOOKUP` with collision re-check (PK must fit in 31 bits) |
 | **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge; `export_structure()` for the UI |
 | **Pager** | Fixed-size pages, cache, allocate; defers main-file writes inside a transaction |
 | **WAL** | Log pages before writing the main file; redo on open; one fsync per COMMIT batch |
@@ -103,8 +104,10 @@ unit (one WAL fsync for the batch). `ROLLBACK` undoes everything since
 `DELETE` / `UPDATE` still autocommits on its own.
 
 `EXPLAIN` shows the access path the executor will use (`PK_POINT_LOOKUP`,
-`PK_RANGE_SCAN`, or `FULL_TABLE_SCAN`) without changing any data. Full-scan
-estimates use the real per-table row count stored in the catalog.
+`PK_RANGE_SCAN`, `INDEX_LOOKUP`, or `FULL_TABLE_SCAN`) without changing any
+data. Full-scan estimates use the real per-table row count stored in the
+catalog. After `CREATE INDEX idx ON t (col)`, equality filters on `col`
+use `INDEX_LOOKUP` (equality only; primary keys must fit in 31 bits).
 
 ## Web UI
 
@@ -159,14 +162,22 @@ prints a table, and writes `benchmarks/results.md`.
 | Full scan (score = n)     | 4.8 lookups/sec   | 1,000 queries, 100,000 hits, 210.39s            |
 | Range query (PK)          | 0.84 ms           | 100 rows (id 40000..40099)                      |
 
+### Full scan vs INDEX_LOOKUP (20,000 rows, on my machine)
+
+| Benchmark                        | Result              | Notes                                              |
+|----------------------------------|---------------------|----------------------------------------------------|
+| Full scan (name = n, no index)   | 21.2 lookups/sec    | 500 queries, 500 hits, 23.62s — on my machine      |
+| INDEX_LOOKUP (name = n)          | 1,903.9 lookups/sec | 500 queries, 500 hits, 0.26s — on my machine       |
+
 **Before / after transactions:** autocommit insert is the Day 5-style
 baseline (~589 inserts/sec). The same 100,000 rows inside `BEGIN` ...
 batches of 1,000 ... `COMMIT` reach ~3,445 inserts/sec — about **6×**
 faster — because each batch pays for only one WAL `fsync`.
 
-Primary-key lookups use the B+ tree (`O(log n)` pages). Filtering on a
-non-key column must scan every leaf, which is why it is hundreds of times
-slower.
+Primary-key lookups use the B+ tree (`O(log n)` pages). Without an index,
+filtering on a non-key column must scan every leaf. With
+`CREATE INDEX` on that column, the planner chooses `INDEX_LOOKUP` and the
+same selective lookups are ~90× faster on my machine (above).
 
 ### Variable-length leaf density (20,000 rows)
 
@@ -183,9 +194,12 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 ## Limitations and tradeoffs
 
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
-- **Rule-based planner only** — no cost model or secondary indexes; non-key
-  filters always full-scan. Range estimates are the inclusive key window
-  (`high - low + 1`), not a histogram of actual matches.
+- **Rule-based planner only** — no cost model. Secondary indexes support
+  **equality only** (`WHERE indexed_col = value` → `INDEX_LOOKUP`); ranges
+  still need the primary key. Index estimates use a fixed fraction of
+  `row_count`. Range estimates are the inclusive key window
+  (`high - low + 1`), not a histogram of actual matches. When a table has a
+  secondary index, primary keys must fit in **31 bits** (`0 .. 2**31-1`).
 - **Variable-length values, 1,000-byte cap** — leaf pages pack records with a
   slot directory (key + offset + length) and payloads growing from the end of
   the page. Values may be any length up to `MAX_VALUE_SIZE` (1,000 bytes);
@@ -195,14 +209,14 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 - **No updating the primary key** — `UPDATE ... SET id = ...` is rejected; change
   non-key columns only. To “move” a key, delete the old row and insert a new one.
 - **No old-file compatibility** — the file header carries a format version
-  (currently 5, which stores a database-wide free-list head in the catalog).
-  Older files are rejected with “unsupported file format version”.
+  (currently 6, which stores secondary-index catalog entries). Older files
+  are rejected with “unsupported file format version”.
 - **DELETE / UPDATE need a WHERE** — bare `DELETE FROM t` / `UPDATE t SET ...`
   without `WHERE` is not supported. `EXPLAIN` only wraps `SELECT` / `UPDATE` /
   `DELETE`.
 - **One table per tree** — each table owns its own B+ tree; the catalog on page 1
-  remembers schemas, root pages, row counts, and the shared free-list head so
-  pages freed by any table can be reused by any.
+  remembers schemas, root pages, row counts, indexes, and the shared free-list
+  head so pages freed by any table or index can be reused by any.
 - **Single-threaded** — no concurrent connections or locking protocol.
 - **No nested transactions** — a second `BEGIN` (or `COMMIT`/`ROLLBACK`
   without `BEGIN`) raises `TransactionError`.

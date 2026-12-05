@@ -9,12 +9,14 @@ Measures:
   5. One range query on the primary key
   6. Variable-length leaf density (20,000 rows, tiny vs mixed values)
      — leaf pages used, avg keys/leaf, PK lookup speed, vs old ~37/leaf
+  7. Full scan vs INDEX_LOOKUP (20,000 rows, 500 non-key lookups)
 
 Results are printed as a table and written to benchmarks/results.md.
 
 Run from the repo root:
     python benchmarks/bench.py
     python benchmarks/bench.py --density-only   # skip the slow 100k suite
+    python benchmarks/bench.py --index-only     # only full-scan vs INDEX_LOOKUP
 """
 
 from __future__ import annotations
@@ -51,9 +53,14 @@ DENSITY_LOOKUPS = 5_000
 TINY_VALUE = b"x" * 10  # ~10-byte payloads
 OLD_FIXED_KEYS_PER_LEAF = 37  # fixed 100-byte slots (pre-variable leaves)
 
+# Full scan vs INDEX_LOOKUP on a non-key column.
+INDEX_BENCH_ROWS = 20_000
+INDEX_BENCH_LOOKUPS = 500
+
 BENCH_DIR = Path(__file__).resolve().parent
 DB_PATH = BENCH_DIR / "bench.db"
 DENSITY_DB_PATH = BENCH_DIR / "bench_density.db"
+INDEX_DB_PATH = BENCH_DIR / "bench_index.db"
 RESULTS_PATH = BENCH_DIR / "results.md"
 
 
@@ -203,6 +210,91 @@ def run_density_benchmark() -> list[dict]:
     return [tiny, mixed]
 
 
+def run_index_benchmark() -> list[tuple[str, str, str]]:
+    """
+    20,000 rows, 500 lookups on a non-key column: full scan vs INDEX_LOOKUP.
+
+    Returns (name, metric, notes) rows labeled for "on my machine".
+    """
+    results: list[tuple[str, str, str]] = []
+    _remove_db_files(INDEX_DB_PATH)
+    db = Database(str(INDEX_DB_PATH))
+    try:
+        db.execute("CREATE TABLE bench (id INT, name TEXT, score INT)")
+        print(
+            f"Index bench: inserting {INDEX_BENCH_ROWS:,} rows...",
+            flush=True,
+        )
+        db.execute("BEGIN")
+        for i in range(1, INDEX_BENCH_ROWS + 1):
+            # Unique names → each equality hits one row (selective INDEX_LOOKUP).
+            db.execute(
+                f"INSERT INTO bench VALUES ({i}, 'u{i}', {i % 50})"
+            )
+        db.execute("COMMIT")
+
+        rng = random.Random(42)
+        names = [
+            f"u{rng.randint(1, INDEX_BENCH_ROWS)}"
+            for _ in range(INDEX_BENCH_LOOKUPS)
+        ]
+
+        print(
+            f"Index bench: {INDEX_BENCH_LOOKUPS:,} full-scan lookups "
+            f"(name = n, no index)...",
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        hits = 0
+        for name in names:
+            res = db.execute(f"SELECT * FROM bench WHERE name = '{name}'")
+            hits += len(res["rows"])
+        full_s = time.perf_counter() - t0
+        full_lps = INDEX_BENCH_LOOKUPS / full_s if full_s > 0 else 0.0
+        results.append(
+            (
+                "Full scan (name = n, no index)",
+                f"{full_lps:,.1f} lookups/sec",
+                f"{INDEX_BENCH_LOOKUPS:,} queries, {hits:,} hits, "
+                f"{full_s:.2f}s — on my machine",
+            )
+        )
+        print(
+            f"  done in {full_s:.2f}s ({full_lps:,.1f} lookups/sec)",
+            flush=True,
+        )
+
+        db.execute("CREATE INDEX idx_name ON bench (name)")
+        print(
+            f"Index bench: {INDEX_BENCH_LOOKUPS:,} INDEX_LOOKUP "
+            f"(name = n, with idx_name)...",
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        hits2 = 0
+        for name in names:
+            res = db.execute(f"SELECT * FROM bench WHERE name = '{name}'")
+            hits2 += len(res["rows"])
+        idx_s = time.perf_counter() - t0
+        idx_lps = INDEX_BENCH_LOOKUPS / idx_s if idx_s > 0 else 0.0
+        results.append(
+            (
+                "INDEX_LOOKUP (name = n)",
+                f"{idx_lps:,.1f} lookups/sec",
+                f"{INDEX_BENCH_LOOKUPS:,} queries, {hits2:,} hits, "
+                f"{idx_s:.2f}s — on my machine",
+            )
+        )
+        print(
+            f"  done in {idx_s:.2f}s ({idx_lps:,.1f} lookups/sec)",
+            flush=True,
+        )
+        assert hits == hits2
+    finally:
+        db.close()
+    return results
+
+
 def run_benchmark() -> list[tuple[str, str, str]]:
     """
     Run all timed SQL scenarios.
@@ -331,10 +423,11 @@ def run_benchmark() -> list[tuple[str, str, str]]:
 
 def write_results(
     sql_rows: list[tuple[str, str, str]] | None,
-    density_rows: list[dict],
+    density_rows: list[dict] | None,
+    index_rows: list[tuple[str, str, str]] | None,
 ) -> str:
     """Format + save results.md; return the markdown body."""
-    # Keep previously published SQL numbers when --density-only is used.
+    # Keep previously published SQL numbers when a partial suite is used.
     if sql_rows is None:
         sql_table = """| Benchmark                 | Result            | Notes                                           |
 |---------------------------|-------------------|-------------------------------------------------|
@@ -350,30 +443,51 @@ def write_results(
             table_rows,
         )
 
-    dens_table_rows: list[list[str]] = []
-    for d in density_rows:
+    if density_rows is None:
+        density_table = """| Workload                  | Leaf pages | Avg keys/leaf | PK lookups  |
+|---------------------------|------------|---------------|-------------|
+| tiny (~10 bytes)          | 215        | 93.0          | 4,314/sec   |
+| mixed (10..500 bytes)     | 2306       | 8.7           | 6,519/sec   |
+| old fixed-slot (≈37/leaf) | ~541       | ~37           | (reference) |"""
+    else:
+        dens_table_rows: list[list[str]] = []
+        for d in density_rows:
+            dens_table_rows.append(
+                [
+                    d["label"],
+                    str(d["leaves"]),
+                    f"{d['avg_keys']:.1f}",
+                    f"{d['lookups_per_sec']:,.0f}/sec",
+                ]
+            )
+        # Reference row: old fixed-slot layout from the earlier README.
+        old_leaves = (
+            DENSITY_ROWS + OLD_FIXED_KEYS_PER_LEAF - 1
+        ) // OLD_FIXED_KEYS_PER_LEAF
         dens_table_rows.append(
             [
-                d["label"],
-                str(d["leaves"]),
-                f"{d['avg_keys']:.1f}",
-                f"{d['lookups_per_sec']:,.0f}/sec",
+                f"old fixed-slot (≈{OLD_FIXED_KEYS_PER_LEAF}/leaf)",
+                f"~{old_leaves}",
+                f"~{OLD_FIXED_KEYS_PER_LEAF}",
+                "(reference)",
             ]
         )
-    # Reference row: old fixed-slot layout from the earlier README.
-    old_leaves = (DENSITY_ROWS + OLD_FIXED_KEYS_PER_LEAF - 1) // OLD_FIXED_KEYS_PER_LEAF
-    dens_table_rows.append(
-        [
-            f"old fixed-slot (≈{OLD_FIXED_KEYS_PER_LEAF}/leaf)",
-            f"~{old_leaves}",
-            f"~{OLD_FIXED_KEYS_PER_LEAF}",
-            "(reference)",
-        ]
-    )
-    density_table = _fmt_table(
-        ["Workload", "Leaf pages", "Avg keys/leaf", "PK lookups"],
-        dens_table_rows,
-    )
+        density_table = _fmt_table(
+            ["Workload", "Leaf pages", "Avg keys/leaf", "PK lookups"],
+            dens_table_rows,
+        )
+
+    if index_rows is None:
+        index_table = (
+            "| Benchmark | Result | Notes |\n"
+            "|-----------|--------|-------|\n"
+            "| (run `python benchmarks/bench.py --index-only`) | — | — |"
+        )
+    else:
+        index_table = _fmt_table(
+            ["Benchmark", "Result", "Notes"],
+            [[n, m, note] for n, m, note in index_rows],
+        )
 
     body = f"""# pagedb benchmark results
 
@@ -384,6 +498,13 @@ Database file: `{DB_PATH.name}` (gitignored).
 ## Numbers
 
 {sql_table}
+
+## Full scan vs INDEX_LOOKUP ({INDEX_BENCH_ROWS:,} rows, on my machine)
+
+{INDEX_BENCH_LOOKUPS:,} lookups on a non-key `name` column, before and after
+`CREATE INDEX idx_name ON bench (name)`.
+
+{index_table}
 
 ## Variable-length leaf density ({DENSITY_ROWS:,} rows)
 
@@ -402,6 +523,9 @@ Compares packing against the old fixed 100-byte slot layout
 - **PK lookup** — `WHERE id = n` uses the B+ tree search (O(log n) pages).
 - **Full scan** — `WHERE score = n` walks every leaf because `score` is not
   the primary key. That is intentionally much slower.
+- **INDEX_LOOKUP** — after `CREATE INDEX` on `name`, the planner chooses
+  `INDEX_LOOKUP` instead of a full scan; the executor verifies real column
+  values (hash collisions never return wrong rows).
 - **Range query** — walks a contiguous leaf chain via `range_scan`.
 - **Leaf density** — tiny (~10-byte) values pack ~2.5× denser than the old
   fixed ~{OLD_FIXED_KEYS_PER_LEAF} keys/leaf. Mixed 10..500-byte values need
@@ -420,24 +544,49 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Only run the 20k-row leaf-density comparison (skip 100k SQL suite)",
     )
+    parser.add_argument(
+        "--index-only",
+        action="store_true",
+        help="Only run the 20k-row full-scan vs INDEX_LOOKUP comparison",
+    )
     args = parser.parse_args(argv)
 
     print("pagedb benchmark")
     print(f"  db file : {DB_PATH}")
-    if not args.density_only:
+    if args.index_only:
+        print(
+            f"  index   : {INDEX_BENCH_ROWS:,} rows, "
+            f"{INDEX_BENCH_LOOKUPS:,} lookups"
+        )
+    elif not args.density_only:
         print(f"  rows    : {NUM_ROWS:,}")
         print(f"  batch   : {BATCH_SIZE:,}")
         print(f"  lookups : {NUM_LOOKUPS:,}")
-    print(f"  density : {DENSITY_ROWS:,} rows (tiny + mixed)")
+        print(
+            f"  index   : {INDEX_BENCH_ROWS:,} rows, "
+            f"{INDEX_BENCH_LOOKUPS:,} lookups"
+        )
+        print(f"  density : {DENSITY_ROWS:,} rows (tiny + mixed)")
+    else:
+        print(f"  density : {DENSITY_ROWS:,} rows (tiny + mixed)")
     print()
 
     sql_rows: list[tuple[str, str, str]] | None = None
-    if not args.density_only:
+    density_rows: list[dict] | None = None
+    index_rows: list[tuple[str, str, str]] | None = None
+
+    if args.index_only:
+        index_rows = run_index_benchmark()
+    elif args.density_only:
+        density_rows = run_density_benchmark()
+    else:
         sql_rows = run_benchmark()
         print()
+        index_rows = run_index_benchmark()
+        print()
+        density_rows = run_density_benchmark()
 
-    density_rows = run_density_benchmark()
-    write_results(sql_rows, density_rows)
+    write_results(sql_rows, density_rows, index_rows)
 
     print()
     print("Results")
@@ -446,20 +595,28 @@ def main(argv: list[str] | None = None) -> int:
         for name, metric, notes in sql_rows:
             print(f"  {name:<28} {metric:<22} {notes}")
         print()
-    print("  Leaf density")
-    for d in density_rows:
+    if index_rows is not None:
+        print("  Full scan vs INDEX_LOOKUP (on my machine)")
+        for name, metric, notes in index_rows:
+            print(f"    {name:<34} {metric:<22} {notes}")
+        print()
+    if density_rows is not None:
+        print("  Leaf density")
+        for d in density_rows:
+            print(
+                f"    {d['label']:<24} "
+                f"leaves={d['leaves']:<5} "
+                f"avg_keys={d['avg_keys']:.1f}  "
+                f"PK={d['lookups_per_sec']:,.0f}/sec"
+            )
+        old_leaves = (
+            DENSITY_ROWS + OLD_FIXED_KEYS_PER_LEAF - 1
+        ) // OLD_FIXED_KEYS_PER_LEAF
         print(
-            f"    {d['label']:<24} "
-            f"leaves={d['leaves']:<5} "
-            f"avg_keys={d['avg_keys']:.1f}  "
-            f"PK={d['lookups_per_sec']:,.0f}/sec"
+            f"    old fixed-slot          "
+            f"leaves=~{old_leaves:<4} "
+            f"avg_keys=~{OLD_FIXED_KEYS_PER_LEAF}"
         )
-    old_leaves = (DENSITY_ROWS + OLD_FIXED_KEYS_PER_LEAF - 1) // OLD_FIXED_KEYS_PER_LEAF
-    print(
-        f"    old fixed-slot          "
-        f"leaves=~{old_leaves:<4} "
-        f"avg_keys=~{OLD_FIXED_KEYS_PER_LEAF}"
-    )
     print()
     print(f"Wrote {RESULTS_PATH}")
     return 0

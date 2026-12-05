@@ -11,3 +11,5 @@ benchmarks/bench.db
 benchmarks/bench.db-wal
 benchmarks/bench_density.db
 benchmarks/bench_density.db-wal
+benchmarks/bench_index.db
+benchmarks/bench_index.db-wal

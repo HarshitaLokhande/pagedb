@@ -14,6 +14,16 @@ Database file: `bench.db` (gitignored).
 | Full scan (score = n)     | 4.8 lookups/sec   | 1,000 queries, 100,000 hits, 210.39s            |
 | Range query (PK)          | 0.84 ms           | 100 rows (id 40000..40099)                      |
 
+## Full scan vs INDEX_LOOKUP (20,000 rows, on my machine)
+
+500 lookups on a non-key `name` column, before and after
+`CREATE INDEX idx_name ON bench (name)`.
+
+| Benchmark                      | Result              | Notes                                         |
+|--------------------------------|---------------------|-----------------------------------------------|
+| Full scan (name = n, no index) | 21.2 lookups/sec    | 500 queries, 500 hits, 23.62s — on my machine |
+| INDEX_LOOKUP (name = n)        | 1,903.9 lookups/sec | 500 queries, 500 hits, 0.26s — on my machine  |
+
 ## Variable-length leaf density (20,000 rows)
 
 Compares packing against the old fixed 100-byte slot layout
@@ -35,9 +45,12 @@ Compares packing against the old fixed 100-byte slot layout
 - **PK lookup** — `WHERE id = n` uses the B+ tree search (O(log n) pages).
 - **Full scan** — `WHERE score = n` walks every leaf because `score` is not
   the primary key. That is intentionally much slower.
+- **INDEX_LOOKUP** — after `CREATE INDEX` on `name`, the planner chooses
+  `INDEX_LOOKUP` instead of a full scan; the executor verifies real column
+  values (hash collisions never return wrong rows).
 - **Range query** — walks a contiguous leaf chain via `range_scan`.
 - **Leaf density** — tiny (~10-byte) values pack ~2.5× denser than the old
-  fixed ~37 keys/leaf (215 leaf pages vs ~541). Mixed 10..500-byte values
-  need more leaf pages because many payloads are larger than the old
-  100-byte cap allowed at all; variable packing still avoids padding every
-  short row to 100 bytes.
+  fixed ~37 keys/leaf. Mixed 10..500-byte values need
+  more leaf pages because many payloads are larger than the old 100-byte
+  cap allowed at all; variable packing still avoids padding every short
+  row to 100 bytes.

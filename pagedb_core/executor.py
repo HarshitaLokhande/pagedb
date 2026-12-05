@@ -20,7 +20,12 @@ from pagedb_core.errors import (
     SQLSyntaxError,
     UnknownTableError,
 )
-from pagedb_core.indexutil import INDEX_PK_MAX, make_index_key
+from pagedb_core.indexutil import (
+    INDEX_PK_MAX,
+    index_key_range,
+    make_index_key,
+    pk_from_index_key,
+)
 from pagedb_core.parser import (
     Begin,
     Commit,
@@ -39,6 +44,7 @@ from pagedb_core.parser import (
 )
 from pagedb_core.planner import (
     FULL_TABLE_SCAN,
+    INDEX_LOOKUP,
     PK_FIRST,
     PK_LAST,
     PK_POINT_LOOKUP,
@@ -154,7 +160,7 @@ def execute_statement(
         )
 
     if isinstance(stmt, Select):
-        return _exec_select(stmt, tables, trees)
+        return _exec_select(stmt, tables, trees, indexes, index_trees)
 
     if isinstance(stmt, Delete):
         return _exec_delete(
@@ -167,7 +173,7 @@ def execute_statement(
         )
 
     if isinstance(stmt, Explain):
-        return _exec_explain(stmt, tables)
+        return _exec_explain(stmt, tables, indexes)
 
     # BEGIN / COMMIT / ROLLBACK are handled in Database.execute so the
     # pager and catalog stay in sync.  Reaching here is a programming error.
@@ -227,9 +233,13 @@ def _get_table(
     return info
 
 
-def _exec_explain(stmt: Explain, tables: dict[str, TableInfo]) -> dict:
+def _exec_explain(
+    stmt: Explain,
+    tables: dict[str, TableInfo],
+    indexes: dict[str, IndexInfo],
+) -> dict:
     """Build a plan and return readable lines — do not touch any data."""
-    plan = plan_statement(stmt.statement, tables)
+    plan = plan_statement(stmt.statement, tables, indexes)
     return {
         "ok": True,
         "action": "explain",
@@ -301,10 +311,12 @@ def _exec_select(
     stmt: Select,
     tables: dict[str, TableInfo],
     trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
 ) -> dict:
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
-    plan = plan_statement(stmt, tables)
+    plan = plan_statement(stmt, tables, indexes)
 
     # --- Aggregate shortcuts (no row scan) ---
     if plan.access_method == ROW_COUNT:
@@ -323,7 +335,7 @@ def _exec_select(
         return _aggregate_result(plan, [(entry[0],)])
 
     # --- Fetch matching rows via the shared plan ---
-    pairs = _fetch_pairs(plan, info, tree)
+    pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
 
     # Aggregates over a scanned set (COUNT / MIN / MAX with WHERE, or
     # MIN/MAX on a non-key column).
@@ -407,10 +419,10 @@ def _exec_delete(
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
     table_indexes = _indexes_on_table(indexes, stmt.table)
-    plan = plan_statement(stmt, tables)
+    plan = plan_statement(stmt, tables, indexes)
 
     # Snapshot matching (key, payload) before any mutation.
-    pairs = _fetch_pairs(plan, info, tree)
+    pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
 
     deleted = 0
     for key, old_payload in pairs:
@@ -451,7 +463,7 @@ def _exec_update(
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
     table_indexes = _indexes_on_table(indexes, stmt.table)
-    plan = plan_statement(stmt, tables)
+    plan = plan_statement(stmt, tables, indexes)
 
     # Refuse updating the primary key — keys identify rows in the tree.
     for col_name, _value in stmt.assignments:
@@ -480,7 +492,7 @@ def _exec_update(
     assignment_map = dict(stmt.assignments)
 
     # Snapshot (key, old payload) before mutating — same plan as SELECT.
-    pairs = _fetch_pairs(plan, info, tree)
+    pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
 
     updated = 0
     for key, old_payload in pairs:
@@ -517,41 +529,109 @@ def _exec_update(
     }
 
 
+def _row_matches_filters(
+    info: TableInfo,
+    full_row: tuple,
+    filters: list[EqualWhere],
+) -> bool:
+    """True when every residual equality filter matches the decoded row."""
+    for filt in filters:
+        col_index = info.col_names.index(filt.column)
+        if full_row[col_index] != filt.value:
+            return False
+    return True
+
+
+def _apply_residual_filters(
+    info: TableInfo,
+    pairs: list[tuple[int, bytes]],
+    filters: list[EqualWhere],
+) -> list[tuple[int, bytes]]:
+    if not filters:
+        return pairs
+    matched: list[tuple[int, bytes]] = []
+    for k, v in pairs:
+        row = _decode_full_row(info, k, v)
+        if _row_matches_filters(info, row, filters):
+            matched.append((k, v))
+    return matched
+
+
 def _fetch_pairs(
     plan: Plan,
     info: TableInfo,
     tree: BPlusTree,
+    indexes: Optional[dict[str, IndexInfo]] = None,
+    index_trees: Optional[dict[str, BPlusTree]] = None,
 ) -> list[tuple[int, bytes]]:
     """
     Read (key, value) pairs using the plan's access method.
 
-    This is the single place that maps PK_POINT_LOOKUP / PK_RANGE_SCAN /
-    FULL_TABLE_SCAN onto BPlusTree.search / range_scan (+ optional filter).
+    Maps PK_POINT_LOOKUP / PK_RANGE_SCAN / INDEX_LOOKUP / FULL_TABLE_SCAN
+    onto BPlusTree.search / range_scan / secondary index lookup, then
+    applies residual AND filters.  INDEX_LOOKUP always re-checks the
+    real column value so hash collisions never return wrong rows.
     """
+    if indexes is None:
+        indexes = {}
+    if index_trees is None:
+        index_trees = {}
+
     if plan.access_method == PK_POINT_LOOKUP:
         assert isinstance(plan.condition, EqualWhere)
         assert isinstance(plan.condition.value, int)
         raw = tree.search(plan.condition.value)
         if raw is None:
-            return []
-        return [(plan.condition.value, raw)]
+            pairs: list[tuple[int, bytes]] = []
+        else:
+            pairs = [(plan.condition.value, raw)]
+        return _apply_residual_filters(info, pairs, plan.filters)
 
     if plan.access_method == PK_RANGE_SCAN:
         assert isinstance(plan.condition, RangeWhere)
-        return tree.range_scan(plan.condition.low, plan.condition.high)
+        pairs = tree.range_scan(plan.condition.low, plan.condition.high)
+        return _apply_residual_filters(info, pairs, plan.filters)
+
+    if plan.access_method == INDEX_LOOKUP:
+        assert isinstance(plan.condition, EqualWhere)
+        assert plan.index_name is not None
+        if plan.index_name not in index_trees:
+            raise SQLSyntaxError(
+                f"Unknown index for INDEX_LOOKUP: {plan.index_name!r}"
+            )
+        idx_tree = index_trees[plan.index_name]
+        low, high = index_key_range(plan.condition.value)
+        candidates = [
+            pk_from_index_key(k) for k, _v in idx_tree.range_scan(low, high)
+        ]
+        col_index = info.col_names.index(plan.condition.column)
+        pairs = []
+        for pk in candidates:
+            raw = tree.search(pk)
+            if raw is None:
+                continue
+            row = _decode_full_row(info, pk, raw)
+            # Hash collisions must never return wrong rows.
+            if row[col_index] != plan.condition.value:
+                continue
+            pairs.append((pk, raw))
+        return _apply_residual_filters(info, pairs, plan.filters)
 
     if plan.access_method == FULL_TABLE_SCAN:
         pairs = tree.range_scan(-(2**63), 2**63 - 1)
         # Optional non-key equality filter (condition may be None).
         if plan.condition is None:
-            return pairs
+            return _apply_residual_filters(info, pairs, plan.filters)
         if isinstance(plan.condition, EqualWhere):
             col_index = info.col_names.index(plan.condition.column)
-            matched: list[tuple[int, bytes]] = []
+            matched = []
             for k, v in pairs:
                 row = _decode_full_row(info, k, v)
-                if row[col_index] == plan.condition.value:
-                    matched.append((k, v))
+                if row[col_index] != plan.condition.value:
+                    continue
+                if not _row_matches_filters(info, row, plan.filters):
+                    continue
+                matched.append((k, v))
             return matched
         raise SQLSyntaxError(
             "FULL_TABLE_SCAN filter only supports equality conditions"
