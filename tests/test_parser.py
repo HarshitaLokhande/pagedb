@@ -84,8 +84,10 @@ class TestParser(unittest.TestCase):
             parse(tokenize("SELECT FROM users"))
 
     def test_trailing_junk_raises(self):
+        # A lone IDENT after the table is a valid alias; need a second
+        # token that cannot continue the SELECT.
         with self.assertRaises(SQLSyntaxError):
-            parse(tokenize("SELECT * FROM users EXTRA"))
+            parse(tokenize("SELECT * FROM users EXTRA JUNK"))
 
     def test_create_requires_type(self):
         with self.assertRaises(SQLSyntaxError):

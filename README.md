@@ -25,6 +25,14 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
   expressions), `LIMIT`, `GROUP BY` / `HAVING`, aggregates
   (`COUNT(*)` / `COUNT(col)` / `COUNT(DISTINCT col)`, `MIN`, `MAX`,
   `SUM`, `AVG`; column aggregates ignore NULL; empty `SUM`/`AVG` → NULL)
+- **JOINs** — `INNER JOIN` / `JOIN` and `LEFT JOIN` with `ON`, table
+  aliases, qualified columns (`u.name`), ambiguous-column errors;
+  chains of up to 3 joins. Planner picks `INDEX_NESTED_LOOP` (PK /
+  secondary index on the inner join key), `HASH_JOIN` (equality, no
+  usable index; build the smaller side), or `NESTED_LOOP` (otherwise).
+  WHERE can push down to a single table’s scan; LEFT JOIN fills
+  unmatched right columns with NULL. `EXPLAIN` shows join order,
+  per-table access, algorithm, and separate scan / group estimates
 - **INSERT extras** — optional column list (reorder / omit with DEFAULT
   or NULL), multi-row `VALUES` (atomic: all rows or none, including in
   autocommit)
@@ -87,8 +95,8 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 |-------|------|
 | **CLI** | Interactive SQL shell |
 | **Web UI** | Single-page Flask UI: run SQL, show results / EXPLAIN, draw the B+ tree as SVG, theme picker |
-| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `DROP TABLE` / `ALTER TABLE ADD COLUMN` / `CREATE INDEX` / `DROP INDEX` / `INSERT` (column list / defaults / multi-row) / `SELECT` (columns / aliases / `DISTINCT` / `ORDER BY` / `LIMIT` / `GROUP BY` / `HAVING` / aggregates) / `DELETE` / `UPDATE` / full `WHERE` (incl. NULL) / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
-| **Planner** | Rule-based access path (PK / index when a top-level AND allows it); `EXPLAIN` shows GROUP (hash aggregate), SORT / no sort, Distinct, Having; same plan object drives the executor |
+| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `DROP TABLE` / `ALTER TABLE ADD COLUMN` / `CREATE INDEX` / `DROP INDEX` / `INSERT` (column list / defaults / multi-row) / `SELECT` (columns / aliases / `DISTINCT` / `ORDER BY` / `LIMIT` / `GROUP BY` / `HAVING` / aggregates / `JOIN`) / `DELETE` / `UPDATE` / full `WHERE` (incl. NULL) / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Planner** | Rule-based access path (PK / index when a top-level AND allows it); join algorithms (`INDEX_NESTED_LOOP` / `HASH_JOIN` / `NESTED_LOOP`); `EXPLAIN` shows join order, GROUP (hash aggregate), SORT / no sort, Distinct, Having, estimated rows and groups; same plan object drives the executor |
 | **Secondary indexes** | Hash+PK packed keys in a separate B+ tree per indexed column; equality `INDEX_LOOKUP` with collision re-check (PK must fit in 31 bits) |
 | **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge |
 | **Pager** | Fixed-size pages, cache, allocate; shared free-list reuse; defers main-file writes inside a transaction |
@@ -215,11 +223,12 @@ python -m pytest -m "not slow"
 python -m pytest
 ```
 
-**380** tests in total; **16** are marked `@pytest.mark.slow`
+**403** tests in total; **17** are marked `@pytest.mark.slow`
 (randomized B+ tree stress, free-page reuse under load, large
 index-vs-scan comparisons, NULL-aware reference checks, result-shaping
-group/distinct checks), so the quick suite runs **364**. That quick
-suite is what you want for day-to-day checks.
+group/distinct checks, larger join-vs-reference checks), so the quick
+suite runs **386**. That quick suite is what you want for day-to-day
+checks.
 
 What the suite covers:
 
@@ -303,10 +312,13 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 ## Limitations
 
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
-- **No JOINs or nested queries** — the SQL surface is intentionally small.
-  Aggregates and grouping are supported (`COUNT` / `COUNT(DISTINCT)` /
-  `MIN` / `MAX` / `SUM` / `AVG`, `GROUP BY`, `HAVING`, `DISTINCT`), but
-  not window functions, `CUBE`/`ROLLUP`, or multi-column `ORDER BY`.
+- **No nested queries / limited JOINs** — `INNER` / `LEFT` joins with
+  `ON` (up to 3 joins, left-deep) are supported; no right/full/cross
+  joins, no subqueries, no window functions, `CUBE`/`ROLLUP`, or
+  multi-column `ORDER BY`. Join algorithm choice is rule-based (index
+  nested loop when the inner join key is PK or indexed; hash join for
+  equality without an index; nested loop otherwise), not a full cost
+  model.
 - **Rule-based planner only** — no cost model. Top-level `AND` can still
   pick `PK_POINT_LOOKUP` / `PK_RANGE_SCAN` / `INDEX_LOOKUP`; `OR` / `NOT`
   at the top force a full scan with the whole predicate as a filter. The
@@ -316,6 +328,7 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
   `row_count`. Range estimates are the inclusive key window
   (`high - low + 1`), not a histogram of actual matches. When a table has a
   secondary index, primary keys must fit in **31 bits** (`0 .. 2**31-1`).
+  Join cardinality estimates are similarly rough.
 - **ALTER is ADD COLUMN only** — no DROP COLUMN / RENAME. Existing rows keep
   their stored column count; new columns read as DEFAULT or NULL without a
   full rewrite. `UNIQUE` / `NOT NULL` on ADD are checked against existing

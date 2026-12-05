@@ -9,8 +9,9 @@ Supported shapes (keywords already uppercased by the tokenizer):
     DROP INDEX name
     ALTER TABLE name ADD COLUMN col TYPE [constraints]
     INSERT INTO name [(col, ...)] VALUES (v1, ...), (v2, ...), ...
-    SELECT [DISTINCT] * | col [AS alias], ... FROM name
+    SELECT [DISTINCT] * | col [AS alias], ... FROM name [alias]
     SELECT * FROM name WHERE <expr>
+    SELECT ... FROM t1 [a] JOIN t2 [b] ON <cond> ...
     SELECT COUNT(*) / COUNT([DISTINCT] col) / MIN / MAX / SUM / AVG
         FROM name [WHERE ...]
     SELECT ... [WHERE ...]
@@ -139,6 +140,15 @@ class CompareWhere:
 
 
 @dataclass
+class ColCompareWhere:
+    """col <op> col — JOIN ON and cross-table comparisons."""
+
+    left: str
+    op: str  # = != <> < <= > >=
+    right: str
+
+
+@dataclass
 class LikeWhere:
     column: str
     pattern: str
@@ -226,12 +236,23 @@ class AggCompareWhere:
     value: LiteralValue
 
 
+@dataclass
+class JoinClause:
+    """One JOIN in FROM: [INNER|LEFT] JOIN table [alias] ON <expr>."""
+
+    join_type: str  # "INNER" | "LEFT"
+    table: str
+    alias: Optional[str]
+    on: "WhereExpr"
+
+
 # Full WHERE tree (includes legacy EqualWhere / RangeWhere / AndWhere).
 WhereExpr = Union[
     EqualWhere,
     RangeWhere,
     AndWhere,
     CompareWhere,
+    ColCompareWhere,
     LikeWhere,
     InWhere,
     BetweenWhere,
@@ -265,6 +286,10 @@ class Select:
     having: Optional[WhereExpr] = None
     order_by: Optional[OrderBy] = None
     limit: Optional[int] = None
+    # Optional correlation name for the leftmost FROM table.
+    table_alias: Optional[str] = None
+    # Zero or more JOIN clauses (left-deep chain).
+    joins: list[JoinClause] = field(default_factory=list)
 
 
 @dataclass
@@ -691,6 +716,20 @@ def _parse_select(cur: _Cursor) -> Select:
     cur.expect_keyword("FROM")
     table = cur.expect("IDENT").value
     assert isinstance(table, str)
+    table_alias = _parse_optional_table_alias(cur)
+
+    joins: list[JoinClause] = []
+    while True:
+        nxt = cur.peek()
+        if nxt is None or nxt.kind != "KEYWORD":
+            break
+        if nxt.value not in ("JOIN", "INNER", "LEFT"):
+            break
+        joins.append(_parse_join_clause(cur))
+        if len(joins) > 3:
+            raise SQLSyntaxError(
+                "At most 3 JOINs are supported in one SELECT"
+            )
 
     where: Optional[WhereClause] = None
     nxt = cur.peek()
@@ -761,7 +800,70 @@ def _parse_select(cur: _Cursor) -> Select:
         having=having,
         order_by=order_by,
         limit=limit,
+        table_alias=table_alias,
+        joins=joins,
     )
+
+
+def _parse_optional_table_alias(cur: _Cursor) -> Optional[str]:
+    """Parse optional AS alias or bare IDENT alias after a table name."""
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "AS":
+        cur.expect_keyword("AS")
+        alias = cur.expect("IDENT").value
+        assert isinstance(alias, str)
+        return alias
+    if nxt is not None and nxt.kind == "IDENT":
+        alias = cur.next().value
+        assert isinstance(alias, str)
+        return alias
+    return None
+
+
+def _parse_join_clause(cur: _Cursor) -> JoinClause:
+    """Parse [INNER|LEFT] JOIN table [alias] ON <expr>."""
+    join_type = "INNER"
+    nxt = cur.peek()
+    assert nxt is not None and nxt.kind == "KEYWORD"
+    if nxt.value == "LEFT":
+        cur.expect_keyword("LEFT")
+        cur.expect_keyword("JOIN")
+        join_type = "LEFT"
+    elif nxt.value == "INNER":
+        cur.expect_keyword("INNER")
+        cur.expect_keyword("JOIN")
+        join_type = "INNER"
+    elif nxt.value == "JOIN":
+        cur.expect_keyword("JOIN")
+        join_type = "INNER"
+    else:
+        raise SQLSyntaxError(f"Expected JOIN, got {nxt.value!r}")
+
+    table = cur.expect("IDENT").value
+    assert isinstance(table, str)
+    alias = _parse_optional_table_alias(cur)
+
+    cur.expect_keyword("ON")
+    on_expr = _parse_or_expr(cur)
+    return JoinClause(
+        join_type=join_type,
+        table=table,
+        alias=alias,
+        on=on_expr,
+    )
+
+
+def _parse_column_ref(cur: _Cursor) -> str:
+    """Parse col or qualifier.col → 'col' or 'qualifier.col'."""
+    first = cur.expect("IDENT").value
+    assert isinstance(first, str)
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "DOT":
+        cur.next()
+        second = cur.expect("IDENT").value
+        assert isinstance(second, str)
+        return f"{first}.{second}"
+    return first
 
 
 def _parse_select_items(cur: _Cursor) -> list[SelectItem]:
@@ -793,8 +895,7 @@ def _parse_one_select_item(cur: _Cursor) -> SelectItem:
         raise SQLSyntaxError(
             "SELECT needs * , an aggregate, or a column list"
         )
-    col = cur.expect("IDENT").value
-    assert isinstance(col, str)
+    col = _parse_column_ref(cur)
     alias = _parse_optional_alias(cur)
     return SelectItem(column=col, alias=alias)
 
@@ -832,14 +933,12 @@ def _parse_aggregate(cur: _Cursor) -> Aggregate:
         ):
             cur.expect_keyword("DISTINCT")
             distinct = True
-        col = cur.expect("IDENT").value
-        assert isinstance(col, str)
+        col = _parse_column_ref(cur)
         cur.expect("RPAREN")
         return Aggregate(func="COUNT", column=col, distinct=distinct)
 
     # MIN / MAX / SUM / AVG need a column name (no DISTINCT).
-    col = cur.expect("IDENT").value
-    assert isinstance(col, str)
+    col = _parse_column_ref(cur)
     cur.expect("RPAREN")
     return Aggregate(func=func, column=col)
 
@@ -849,9 +948,7 @@ def _parse_group_by(cur: _Cursor) -> list[str]:
     cur.expect_keyword("BY")
     cols: list[str] = []
     while True:
-        col = cur.expect("IDENT").value
-        assert isinstance(col, str)
-        cols.append(col)
+        cols.append(_parse_column_ref(cur))
         nxt = cur.peek()
         if nxt is not None and nxt.kind == "COMMA":
             cur.next()
@@ -918,8 +1015,7 @@ def _parse_having_predicate(cur: _Cursor) -> WhereExpr:
         return AggCompareWhere(aggregate=agg, op=op, value=value)
 
     # Group-key / alias comparison (same shapes as WHERE on a column).
-    col = cur.expect("IDENT").value
-    assert isinstance(col, str)
+    col = _parse_column_ref(cur)
 
     nxt = cur.peek()
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "IS":
@@ -937,6 +1033,11 @@ def _parse_having_predicate(cur: _Cursor) -> WhereExpr:
     assert isinstance(op, str)
     if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
         raise SQLSyntaxError(f"Unsupported HAVING operator {op!r}")
+    # Literal or another column (rare in HAVING, allowed for symmetry).
+    peek = cur.peek()
+    if peek is not None and peek.kind == "IDENT":
+        right = _parse_column_ref(cur)
+        return ColCompareWhere(left=col, op=op, right=right)
     value = _parse_literal(cur)
     if op == "=":
         return EqualWhere(column=col, value=value)
@@ -964,8 +1065,7 @@ def _parse_order_by(cur: _Cursor) -> OrderBy:
             aggregate=agg,
         )
 
-    col = cur.expect("IDENT").value
-    assert isinstance(col, str)
+    col = _parse_column_ref(cur)
 
     direction = "ASC"
     nxt = cur.peek()
@@ -1090,8 +1190,7 @@ def _parse_predicate(cur: _Cursor) -> WhereExpr:
         cur.expect("RPAREN")
         return expr
 
-    col = cur.expect("IDENT").value
-    assert isinstance(col, str)
+    col = _parse_column_ref(cur)
 
     nxt = cur.peek()
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "IS":
@@ -1115,6 +1214,13 @@ def _parse_predicate(cur: _Cursor) -> WhereExpr:
     assert isinstance(op, str)
     if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
         raise SQLSyntaxError(f"Unsupported WHERE operator {op!r}")
+
+    # Right-hand side may be a column (JOIN ON / cross-table) or a literal.
+    peek = cur.peek()
+    if peek is not None and peek.kind == "IDENT":
+        right = _parse_column_ref(cur)
+        return ColCompareWhere(left=col, op=op, right=right)
+
     value = _parse_literal(cur)
     if op == "=":
         return EqualWhere(column=col, value=value)
@@ -1260,6 +1366,8 @@ def format_where_expr(expr: Optional[WhereExpr]) -> str:
         return _format_equal(expr)
     if isinstance(expr, CompareWhere):
         return _format_compare(expr)
+    if isinstance(expr, ColCompareWhere):
+        return f"{expr.left} {expr.op} {expr.right}"
     if isinstance(expr, RangeWhere):
         return (
             f"{expr.column} >= {expr.low} "

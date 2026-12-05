@@ -70,6 +70,9 @@ KEYWORDS = {
     "DISTINCT",
     "GROUP",
     "HAVING",
+    "JOIN",
+    "INNER",
+    "LEFT",
 }
 
 
@@ -114,6 +117,10 @@ def tokenize(sql: str) -> list[Token]:
             continue
         if ch == "*":
             tokens.append(Token("STAR", "*"))
+            i += 1
+            continue
+        if ch == ".":
+            tokens.append(Token("DOT", "."))
             i += 1
             continue
 

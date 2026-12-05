@@ -42,6 +42,7 @@ from pagedb_core.parser import (
     BetweenWhere,
     BoolAnd,
     BoolOr,
+    ColCompareWhere,
     Commit,
     CompareWhere,
     CreateIndex,
@@ -69,13 +70,20 @@ from pagedb_core.parser import (
 )
 from pagedb_core.planner import (
     FULL_TABLE_SCAN,
+    HASH_JOIN,
     INDEX_LOOKUP,
+    INDEX_NESTED_LOOP,
+    NESTED_LOOP,
     PK_FIRST,
     PK_LAST,
     PK_POINT_LOOKUP,
     PK_RANGE_SCAN,
+    JoinPlan,
     Plan,
     ROW_COUNT,
+    _bare_output_name,
+    _plan_for,
+    _unqualify_where_for_table,
     format_plan_lines,
     plan_statement,
 )
@@ -582,9 +590,14 @@ def _exec_select(
     indexes: dict[str, IndexInfo],
     index_trees: dict[str, BPlusTree],
 ) -> dict:
+    plan = plan_statement(stmt, tables, indexes)
+    if plan.joins:
+        return _exec_join_select(
+            stmt, plan, tables, trees, indexes, index_trees
+        )
+
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
-    plan = plan_statement(stmt, tables, indexes)
 
     # GROUP BY / multi-aggregate hash path (same plan object as EXPLAIN).
     if _uses_hash_aggregate(plan):
@@ -655,6 +668,646 @@ def _exec_select(
     if plan.limit is not None:
         projected = projected[: plan.limit]
     return {"columns": out_cols, "rows": projected}
+
+
+def _exec_join_select(
+    stmt: Select,
+    plan: Plan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+) -> dict:
+    """Run a join plan, then project / group / order / limit."""
+    left_corr = plan.table_alias or plan.table
+    left_push = plan.pushed_filters.get(left_corr)
+    rows = _scan_table_as_dicts(
+        left_corr,
+        plan.table,
+        tables,
+        trees,
+        indexes,
+        index_trees,
+        left_push,
+    )
+
+    for jp in plan.joins:
+        rows = _apply_join_step(
+            rows, jp, tables, trees, indexes, index_trees
+        )
+
+    if plan.where_filter is not None:
+        rows = [
+            r
+            for r in rows
+            if _eval_where_on_map(plan.where_filter, r)
+        ]
+
+    # Stable set of all qualified columns in join order.
+    all_cols: list[str] = []
+    for corr in plan.join_order:
+        # Find table for corr
+        tname = plan.table if corr == left_corr else None
+        if tname is None:
+            for jp in plan.joins:
+                if jp.right_alias == corr:
+                    tname = jp.right_table
+                    break
+        assert tname is not None
+        info = tables[tname]
+        for col in info.col_names:
+            all_cols.append(f"{corr}.{col}")
+
+    tuple_rows = [
+        tuple(r.get(c) for c in all_cols) for r in rows
+    ]
+    shim = _JoinShim(all_cols)
+
+    plan_stmt = Select(
+        table=stmt.table,
+        where=None,
+        select_list=plan.select_list,
+        aggregate=plan.aggregate,
+        select_items=plan.select_items,
+        distinct=plan.distinct,
+        group_by=plan.group_by,
+        having=plan.having,
+        order_by=plan.order_by,
+        limit=plan.limit,
+        table_alias=stmt.table_alias,
+        joins=list(stmt.joins),
+    )
+
+    if _uses_hash_aggregate(plan):
+        return _exec_group_from_rows(plan_stmt, plan, shim, tuple_rows)
+
+    if plan.aggregate is not None and plan.group_by is None:
+        return _exec_aggregate_over_rows(plan_stmt, plan, shim, tuple_rows)
+
+    # ORDER BY on base (qualified) columns before projection — same as
+    # single-table SELECT.
+    if (
+        plan.order_by is not None
+        and plan.order_by.column in shim.col_names
+    ):
+        reverse = plan.order_by.direction == "DESC"
+        idx = shim.col_names.index(plan.order_by.column)
+        tuple_rows = sorted(
+            tuple_rows,
+            key=lambda r: _NullsFirst(r[idx]),
+            reverse=reverse,
+        )
+
+    projected, out_cols = _project_join_rows(plan_stmt, shim, tuple_rows)
+
+    if plan.distinct:
+        projected = _distinct_rows(projected)
+
+    # ORDER BY alias (not a base qualified column).
+    if (
+        plan.order_by is not None
+        and plan.order_by.column not in shim.col_names
+        and plan.order_by.column in out_cols
+    ):
+        projected = _order_plain_rows(plan, shim, out_cols, projected)
+
+    if plan.limit is not None:
+        projected = projected[: plan.limit]
+    return {"columns": out_cols, "rows": projected}
+
+
+class _JoinShim:
+    """Minimal stand-in for TableInfo when evaluating joined rows."""
+
+    def __init__(self, col_names: list[str]):
+        self.col_names = col_names
+        self.columns = [(c, "TEXT") for c in col_names]
+        self.name = "__join__"
+        self.pk_name = col_names[0] if col_names else ""
+
+
+def _scan_table_as_dicts(
+    corr: str,
+    table: str,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+    pushed_where: Optional[WhereExpr],
+) -> list[dict]:
+    info = tables[table]
+    where = (
+        _unqualify_where_for_table(pushed_where, corr)
+        if pushed_where is not None
+        else None
+    )
+    scan_plan = _plan_for(table, where, tables, indexes)
+    pairs = _fetch_pairs(
+        scan_plan, info, trees[table], indexes, index_trees
+    )
+    rows: list[dict] = []
+    for k, v in pairs:
+        full = _decode_full_row(info, k, v)
+        rows.append(
+            {
+                f"{corr}.{col}": full[i]
+                for i, col in enumerate(info.col_names)
+            }
+        )
+    return rows
+
+
+def _null_right_row(jp: JoinPlan, tables: dict[str, TableInfo]) -> dict:
+    info = tables[jp.right_table]
+    return {f"{jp.right_alias}.{col}": None for col in info.col_names}
+
+
+def _merge_rows(left: dict, right: dict) -> dict:
+    merged = dict(left)
+    merged.update(right)
+    return merged
+
+
+def _apply_join_step(
+    left_rows: list[dict],
+    jp: JoinPlan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+) -> list[dict]:
+    if jp.algorithm == HASH_JOIN:
+        return _hash_join(left_rows, jp, tables, trees, indexes, index_trees)
+    if jp.algorithm == INDEX_NESTED_LOOP:
+        return _index_nested_loop(
+            left_rows, jp, tables, trees, indexes, index_trees
+        )
+    return _nested_loop(
+        left_rows, jp, tables, trees, indexes, index_trees
+    )
+
+
+def _load_right_dicts(
+    jp: JoinPlan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+) -> list[dict]:
+    return _scan_table_as_dicts(
+        jp.right_alias,
+        jp.right_table,
+        tables,
+        trees,
+        indexes,
+        index_trees,
+        jp.pushed_where,
+    )
+
+
+def _on_matches(jp: JoinPlan, left: dict, right: dict) -> bool:
+    return _eval_where_on_map(jp.on, _merge_rows(left, right))
+
+
+def _nested_loop(
+    left_rows: list[dict],
+    jp: JoinPlan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+) -> list[dict]:
+    right_rows = _load_right_dicts(
+        jp, tables, trees, indexes, index_trees
+    )
+    out: list[dict] = []
+    for left in left_rows:
+        matched = False
+        for right in right_rows:
+            if _on_matches(jp, left, right):
+                out.append(_merge_rows(left, right))
+                matched = True
+        if not matched and jp.join_type == "LEFT":
+            out.append(_merge_rows(left, _null_right_row(jp, tables)))
+    return out
+
+
+def _index_nested_loop(
+    left_rows: list[dict],
+    jp: JoinPlan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+) -> list[dict]:
+    if jp.left_key is None or jp.right_key is None:
+        return _nested_loop(
+            left_rows, jp, tables, trees, indexes, index_trees
+        )
+
+    info = tables[jp.right_table]
+    tree = trees[jp.right_table]
+    right_bare = jp.right_key.split(".", 1)[1]
+    out: list[dict] = []
+
+    for left in left_rows:
+        probe = left.get(jp.left_key)
+        matched = False
+        candidates: list[dict] = []
+
+        if probe is None:
+            candidates = []
+        elif jp.right_access == PK_POINT_LOOKUP:
+            if isinstance(probe, int) and not isinstance(probe, bool):
+                raw = tree.search(probe)
+                if raw is not None:
+                    full = _decode_full_row(info, probe, raw)
+                    candidates = [
+                        {
+                            f"{jp.right_alias}.{col}": full[i]
+                            for i, col in enumerate(info.col_names)
+                        }
+                    ]
+        elif jp.right_access == INDEX_LOOKUP and jp.right_index is not None:
+            idx_tree = index_trees[jp.right_index]
+            low, high = index_key_range(probe)
+            pks = [
+                pk_from_index_key(k)
+                for k, _v in idx_tree.range_scan(low, high)
+            ]
+            col_index = info.col_names.index(right_bare)
+            for pk in pks:
+                raw = tree.search(pk)
+                if raw is None:
+                    continue
+                full = _decode_full_row(info, pk, raw)
+                if not _sql_equals(full[col_index], probe):
+                    continue
+                candidates.append(
+                    {
+                        f"{jp.right_alias}.{col}": full[i]
+                        for i, col in enumerate(info.col_names)
+                    }
+                )
+        else:
+            # Forced INL without usable index — scan filter by key.
+            for right in _load_right_dicts(
+                jp, tables, trees, indexes, index_trees
+            ):
+                if _sql_equals(right.get(jp.right_key), probe):
+                    candidates.append(right)
+
+        for right in candidates:
+            # Re-check full ON + pushdown (pushdown already in scan when used).
+            if jp.pushed_where is not None:
+                if not _eval_where_on_map(jp.pushed_where, right):
+                    continue
+            if _on_matches(jp, left, right):
+                out.append(_merge_rows(left, right))
+                matched = True
+
+        if not matched and jp.join_type == "LEFT":
+            out.append(_merge_rows(left, _null_right_row(jp, tables)))
+    return out
+
+
+def _hash_join(
+    left_rows: list[dict],
+    jp: JoinPlan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+) -> list[dict]:
+    if jp.left_key is None or jp.right_key is None:
+        return _nested_loop(
+            left_rows, jp, tables, trees, indexes, index_trees
+        )
+
+    right_rows = _load_right_dicts(
+        jp, tables, trees, indexes, index_trees
+    )
+    build_side = jp.build_side or "right"
+
+    def key_val(row: dict, key: str):
+        return row.get(key)
+
+    out: list[dict] = []
+
+    if build_side == "right":
+        buckets: dict[Any, list[dict]] = {}
+        for r in right_rows:
+            kv = key_val(r, jp.right_key)
+            if kv is None:
+                continue
+            buckets.setdefault(kv, []).append(r)
+        for left in left_rows:
+            kv = key_val(left, jp.left_key)
+            matched = False
+            if kv is not None:
+                for right in buckets.get(kv, []):
+                    if _on_matches(jp, left, right):
+                        out.append(_merge_rows(left, right))
+                        matched = True
+            if not matched and jp.join_type == "LEFT":
+                out.append(
+                    _merge_rows(left, _null_right_row(jp, tables))
+                )
+        return out
+
+    # Build left, probe right (INNER only in practice for LEFT).
+    buckets = {}
+    for left in left_rows:
+        kv = key_val(left, jp.left_key)
+        if kv is None:
+            continue
+        buckets.setdefault(kv, []).append(left)
+    seen_left: set[int] = set()
+    for right in right_rows:
+        kv = key_val(right, jp.right_key)
+        if kv is None:
+            continue
+        for left in buckets.get(kv, []):
+            if _on_matches(jp, left, right):
+                out.append(_merge_rows(left, right))
+                seen_left.add(id(left))
+    if jp.join_type == "LEFT":
+        for left in left_rows:
+            if id(left) not in seen_left:
+                out.append(
+                    _merge_rows(left, _null_right_row(jp, tables))
+                )
+    return out
+
+
+def _eval_where_on_map(expr: Optional[WhereExpr], row: dict) -> bool:
+    if expr is None:
+        return True
+    # Adapt map → parallel col_names / tuple for the existing evaluator.
+    cols = list(row.keys())
+    tup = tuple(row[c] for c in cols)
+    return eval_where(expr, cols, tup)
+
+
+def _project_join_rows(
+    stmt: Select,
+    shim: _JoinShim,
+    rows: list[tuple],
+) -> tuple[list[tuple], list[str]]:
+    if stmt.select_list is None and stmt.select_items is None:
+        # SELECT * — disambiguate duplicate bare names.
+        bare_counts: dict[str, int] = {}
+        for c in shim.col_names:
+            bare = _bare_output_name(c)
+            bare_counts[bare] = bare_counts.get(bare, 0) + 1
+        out_cols = []
+        indices = list(range(len(shim.col_names)))
+        for c in shim.col_names:
+            bare = _bare_output_name(c)
+            out_cols.append(c if bare_counts[bare] > 1 else bare)
+        return [tuple(row[i] for i in indices) for row in rows], out_cols
+
+    if stmt.select_items is not None:
+        # Should be handled by group path; plain items only.
+        items = [it for it in stmt.select_items if it.aggregate is None]
+        out_cols = []
+        indices = []
+        for it in items:
+            assert it.column is not None
+            indices.append(shim.col_names.index(it.column))
+            out_cols.append(
+                it.alias
+                if it.alias is not None
+                else _bare_output_name(it.column)
+            )
+        return (
+            [tuple(row[i] for i in indices) for row in rows],
+            out_cols,
+        )
+
+    assert stmt.select_list is not None
+    out_cols = []
+    indices = []
+    for col, alias in stmt.select_list:
+        if col in shim.col_names:
+            indices.append(shim.col_names.index(col))
+        else:
+            # Unqualified — unique bare match.
+            matches = [
+                i
+                for i, c in enumerate(shim.col_names)
+                if _bare_output_name(c) == col or c == col
+            ]
+            if len(matches) != 1:
+                raise SQLSyntaxError(
+                    f"Ambiguous column {col!r}"
+                    if len(matches) > 1
+                    else f"Unknown column {col!r}"
+                )
+            indices.append(matches[0])
+            col = shim.col_names[matches[0]]
+        out_cols.append(
+            alias if alias is not None else _bare_output_name(col)
+        )
+    return [tuple(row[i] for i in indices) for row in rows], out_cols
+
+
+def _order_plain_rows(
+    plan: Plan,
+    shim: _JoinShim,
+    out_cols: list[str],
+    rows: list[tuple],
+) -> list[tuple]:
+    if plan.order_by is None or not rows:
+        return rows
+    ob = plan.order_by
+    reverse = ob.direction == "DESC"
+    if ob.column in out_cols:
+        idx = out_cols.index(ob.column)
+    elif ob.column in shim.col_names:
+        # Order before projection — not used; order after projection by bare.
+        bare = _bare_output_name(ob.column)
+        if bare in out_cols:
+            idx = out_cols.index(bare)
+        else:
+            raise SQLSyntaxError(
+                f"Unknown column {ob.column!r} in ORDER BY"
+            )
+    else:
+        bare = _bare_output_name(ob.column)
+        if bare in out_cols:
+            idx = out_cols.index(bare)
+        else:
+            raise SQLSyntaxError(
+                f"Unknown column {ob.column!r} in ORDER BY"
+            )
+    return sorted(
+        rows, key=lambda r: _NullsFirst(r[idx]), reverse=reverse
+    )
+
+
+def _exec_group_from_rows(
+    stmt: Select,
+    plan: Plan,
+    info: _JoinShim,
+    decoded: list[tuple],
+) -> dict:
+    """Hash-aggregate already-decoded joined rows."""
+    items = _effective_select_items_join(stmt, info)
+    group_cols = list(stmt.group_by or plan.group_by or [])
+    group_indices = [info.col_names.index(c) for c in group_cols]
+    aggs = [it.aggregate for it in items if it.aggregate is not None]
+    assert all(a is not None for a in aggs)
+    agg_list: list[Aggregate] = aggs  # type: ignore[assignment]
+
+    groups: dict[tuple, list] = {}
+    if not group_cols:
+        key: tuple = ()
+        groups[key] = _agg_state_new(agg_list)
+        for row in decoded:
+            for st, agg in zip(groups[key], agg_list):
+                _agg_state_feed(info, st, agg, row)
+    else:
+        for row in decoded:
+            key = tuple(row[i] for i in group_indices)
+            if key not in groups:
+                groups[key] = _agg_state_new(agg_list)
+            for st, agg in zip(groups[key], agg_list):
+                _agg_state_feed(info, st, agg, row)
+
+    out_cols: list[str] = []
+    for item in items:
+        if item.alias is not None:
+            out_cols.append(item.alias)
+        elif item.aggregate is not None:
+            out_cols.append(aggregate_label(item.aggregate))
+        else:
+            assert item.column is not None
+            out_cols.append(_bare_output_name(item.column))
+
+    result_rows: list[tuple] = []
+    having_names: list[str] = []
+    for col in group_cols:
+        if col not in having_names:
+            having_names.append(col)
+    for item in items:
+        label = (
+            item.alias
+            if item.alias is not None
+            else (
+                aggregate_label(item.aggregate)
+                if item.aggregate is not None
+                else _bare_output_name(item.column or "")
+            )
+        )
+        if label not in having_names:
+            having_names.append(label)
+        if item.aggregate is not None:
+            raw = aggregate_label(item.aggregate)
+            if raw not in having_names:
+                having_names.append(raw)
+        elif item.column is not None:
+            bare = _bare_output_name(item.column)
+            if bare not in having_names:
+                having_names.append(bare)
+
+    for key, states in groups.items():
+        agg_vals = _finalize_agg_values(agg_list, states)
+        agg_i = 0
+        out_row_vals: list = []
+        having_map: dict[str, Any] = {}
+        for i, col in enumerate(group_cols):
+            having_map[col] = key[i]
+            having_map[_bare_output_name(col)] = key[i]
+        for item in items:
+            if item.aggregate is not None:
+                val = agg_vals[agg_i]
+                agg_i += 1
+                label = (
+                    item.alias
+                    if item.alias is not None
+                    else aggregate_label(item.aggregate)
+                )
+                out_row_vals.append(val)
+                having_map[label] = val
+                having_map[aggregate_label(item.aggregate)] = val
+            else:
+                assert item.column is not None
+                gidx = group_cols.index(item.column)
+                val = key[gidx]
+                out_row_vals.append(val)
+                label = (
+                    item.alias
+                    if item.alias is not None
+                    else _bare_output_name(item.column)
+                )
+                having_map[label] = val
+
+        if plan.having is not None:
+            having_row = tuple(having_map.get(n) for n in having_names)
+            if not _eval_having(
+                plan.having, having_names, having_row, having_map
+            ):
+                continue
+        result_rows.append(tuple(out_row_vals))
+
+    if plan.distinct:
+        result_rows = _distinct_rows(result_rows)
+
+    result_rows = _order_group_rows(
+        plan, info, out_cols, result_rows, items
+    )
+    if plan.limit is not None:
+        result_rows = result_rows[: plan.limit]
+    return {"columns": out_cols, "rows": result_rows}
+
+
+def _effective_select_items_join(
+    stmt: Select, info: _JoinShim
+) -> list[SelectItem]:
+    if stmt.select_items is not None:
+        return stmt.select_items
+    if stmt.aggregate is not None:
+        return [SelectItem(aggregate=stmt.aggregate)]
+    if stmt.select_list is not None:
+        return [
+            SelectItem(column=col, alias=alias)
+            for col, alias in stmt.select_list
+        ]
+    return [SelectItem(column=c) for c in info.col_names]
+
+
+def _exec_aggregate_over_rows(
+    stmt: Select,
+    plan: Plan,
+    info: _JoinShim,
+    rows: list[tuple],
+) -> dict:
+    assert plan.aggregate is not None
+    agg = plan.aggregate
+    # Reuse pair-based logic by feeding synthetic pairs — easier to
+    # evaluate directly on tuples.
+    if agg.func == "COUNT" and agg.column is None and not agg.distinct:
+        value: Any = len(rows)
+    else:
+        states = _agg_state_new([agg])
+        for row in rows:
+            _agg_state_feed(info, states[0], agg, row)
+        value = _agg_state_finish(states[0], agg)
+        if value is None and agg.func in ("MIN", "MAX") and not rows:
+            return _aggregate_result(stmt, plan, [])
+        if (
+            value is None
+            and agg.func in ("MIN", "MAX")
+            and rows
+            and all(
+                row[info.col_names.index(agg.column)] is None
+                for row in rows
+                if agg.column is not None
+            )
+        ):
+            return _aggregate_result(stmt, plan, [(None,)])
+    return _aggregate_result(stmt, plan, [(value,)])
 
 
 def _aggregate_column_label(plan: Plan) -> str:
@@ -1021,6 +1674,8 @@ def _order_group_rows(
             )
     elif ob.column in out_cols:
         idx = out_cols.index(ob.column)
+    elif _bare_output_name(ob.column) in out_cols:
+        idx = out_cols.index(_bare_output_name(ob.column))
     elif ob.column in info.col_names and ob.column in out_cols:
         idx = out_cols.index(ob.column)
     else:
@@ -1303,6 +1958,11 @@ def _eval_where_tri(
         return _sql_compare(
             expr.op, row[col_names.index(expr.column)], expr.value
         )
+
+    if isinstance(expr, ColCompareWhere):
+        left = row[col_names.index(expr.left)]
+        right = row[col_names.index(expr.right)]
+        return _sql_compare(expr.op, left, right)
 
     if isinstance(expr, RangeWhere):
         val = row[col_names.index(expr.column)]

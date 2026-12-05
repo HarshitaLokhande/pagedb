@@ -35,12 +35,14 @@ from pagedb_core.parser import (
     BetweenWhere,
     BoolAnd,
     BoolOr,
+    ColCompareWhere,
     CompareWhere,
     Delete,
     EqualWhere,
     InWhere,
     IsNotNullWhere,
     IsNullWhere,
+    JoinClause,
     LikeWhere,
     NotWhere,
     OrderBy,
@@ -66,8 +68,35 @@ ROW_COUNT = "ROW_COUNT"
 PK_FIRST = "PK_FIRST"
 PK_LAST = "PK_LAST"
 
+# Join algorithms (EXPLAIN + executor).
+INDEX_NESTED_LOOP = "INDEX_NESTED_LOOP"
+NESTED_LOOP = "NESTED_LOOP"
+HASH_JOIN = "HASH_JOIN"
+
+# Tests may set FORCE_JOIN_ALGORITHM[0] to force one algorithm.
+FORCE_JOIN_ALGORITHM: list[Optional[str]] = [None]
+
 # Statements the planner knows how to plan.
 Plannable = Union[Select, Update, Delete]
+
+
+@dataclass
+class JoinPlan:
+    """One join step in a left-deep plan."""
+
+    join_type: str  # INNER | LEFT
+    algorithm: str
+    right_table: str
+    right_alias: str
+    on: WhereExpr
+    right_access: str = FULL_TABLE_SCAN
+    right_index: Optional[str] = None
+    left_key: Optional[str] = None
+    right_key: Optional[str] = None
+    build_side: Optional[str] = None  # "left" | "right" for HASH_JOIN
+    estimated_rows: int = 0
+    # WHERE pushdown applied to the right table before / during the join.
+    pushed_where: Optional[WhereExpr] = None
 
 # INT bounds used when a PK range is open on one side.
 _PK_MIN = -(2**63)
@@ -114,6 +143,19 @@ class Plan:
     group_by: Optional[list[str]] = None
     having: Optional[WhereExpr] = None
     select_items: Optional[list[SelectItem]] = None
+    # Rewritten SELECT list (qualified columns) for join plans.
+    select_list: Optional[list[tuple[str, Optional[str]]]] = None
+    # Join extras (None / empty → single-table plan).
+    table_alias: Optional[str] = None
+    joins: list[JoinPlan] = field(default_factory=list)
+    # Correlation name → pushed single-table WHERE.
+    pushed_filters: dict[str, WhereExpr] = field(default_factory=dict)
+    # Output estimate after grouping (EXPLAIN shows separately).
+    estimated_groups: Optional[int] = None
+    # Ordered correlation names in join order (leftmost first).
+    join_order: list[str] = field(default_factory=list)
+    # Leftmost table scan estimate (EXPLAIN); estimated_rows is final.
+    base_estimated_rows: Optional[int] = None
 
 
 def plan_statement(
@@ -145,6 +187,9 @@ def plan_statement(
 
 
 def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
+    if stmt.joins:
+        return _plan_join_select(stmt, tables, indexes)
+
     info = tables.get(stmt.table)
     if info is None:
         raise UnknownTableError(f"Unknown table: {stmt.table!r}")
@@ -159,7 +204,9 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
         base = _plan_for(stmt.table, stmt.where, tables, indexes)
         if stmt.aggregate is not None:
             base.aggregate = stmt.aggregate
-        base.estimated_rows = max(1, info.row_count // 3)
+        # Keep scan estimate; expose group estimate separately.
+        scan_est = base.estimated_rows
+        base.estimated_groups = max(1, scan_est // 3) if scan_est > 0 else 0
         return _with_select_extras(base, stmt, needs_sort)
 
     # Validate / plan classic single aggregate.
@@ -225,6 +272,773 @@ def _multi_agg_select(stmt: Select) -> bool:
         len(aggs) >= 1
         and any(it.aggregate is None for it in stmt.select_items)
     )
+
+
+# ---------------------------------------------------------------------------
+# Join planning
+# ---------------------------------------------------------------------------
+
+
+def _corr_name(table: str, alias: Optional[str]) -> str:
+    return alias if alias is not None else table
+
+
+def _build_scope(
+    stmt: Select, tables: dict
+) -> list[tuple[str, str, object]]:
+    """
+    Return [(corr, table_name, TableInfo), ...] in join order.
+    corr is the alias or the table name.
+    """
+    scope: list[tuple[str, str, object]] = []
+    seen: set[str] = set()
+
+    def add(table_name: str, alias: Optional[str]) -> None:
+        info = tables.get(table_name)
+        if info is None:
+            raise UnknownTableError(f"Unknown table: {table_name!r}")
+        corr = _corr_name(table_name, alias)
+        if corr in seen:
+            raise SQLSyntaxError(
+                f"Duplicate table alias {corr!r} in FROM clause"
+            )
+        seen.add(corr)
+        scope.append((corr, table_name, info))
+
+    add(stmt.table, stmt.table_alias)
+    for j in stmt.joins:
+        add(j.table, j.alias)
+    return scope
+
+
+def _split_col(ref: str) -> tuple[Optional[str], str]:
+    if "." in ref:
+        qual, col = ref.split(".", 1)
+        return qual, col
+    return None, ref
+
+
+def _resolve_column(
+    ref: str,
+    scope: list[tuple[str, str, object]],
+    *,
+    context: str,
+) -> tuple[str, str, object]:
+    """
+    Resolve a column ref to (corr, bare_column, TableInfo).
+
+    Raises Ambiguous / unknown errors.
+    """
+    qual, col = _split_col(ref)
+    if qual is not None:
+        for corr, _tname, info in scope:
+            if corr == qual:
+                if col not in info.col_names:
+                    raise SQLSyntaxError(
+                        f"Unknown column {ref!r} in {context}"
+                    )
+                return corr, col, info
+        raise SQLSyntaxError(
+            f"Unknown table/alias {qual!r} in {context}"
+        )
+
+    matches = [
+        (corr, info)
+        for corr, _tname, info in scope
+        if col in info.col_names
+    ]
+    if not matches:
+        raise SQLSyntaxError(f"Unknown column {col!r} in {context}")
+    if len(matches) > 1:
+        raise SQLSyntaxError(f"Ambiguous column {col!r}")
+    corr, info = matches[0]
+    return corr, col, info
+
+
+def _qualify(corr: str, col: str) -> str:
+    return f"{corr}.{col}"
+
+
+def _rewrite_col_ref(
+    ref: str,
+    scope: list[tuple[str, str, object]],
+    *,
+    context: str,
+) -> str:
+    corr, col, _info = _resolve_column(ref, scope, context=context)
+    return _qualify(corr, col)
+
+
+def _rewrite_where_cols(
+    expr: Optional[WhereExpr],
+    scope: list[tuple[str, str, object]],
+    *,
+    context: str,
+) -> Optional[WhereExpr]:
+    if expr is None:
+        return None
+    if isinstance(expr, EqualWhere):
+        return EqualWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context),
+            value=expr.value,
+        )
+    if isinstance(expr, CompareWhere):
+        return CompareWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context),
+            op=expr.op,
+            value=expr.value,
+        )
+    if isinstance(expr, ColCompareWhere):
+        return ColCompareWhere(
+            left=_rewrite_col_ref(expr.left, scope, context=context),
+            op=expr.op,
+            right=_rewrite_col_ref(expr.right, scope, context=context),
+        )
+    if isinstance(expr, RangeWhere):
+        return RangeWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context),
+            low=expr.low,
+            high=expr.high,
+        )
+    if isinstance(expr, AndWhere):
+        return AndWhere(
+            conditions=[
+                EqualWhere(
+                    column=_rewrite_col_ref(
+                        c.column, scope, context=context
+                    ),
+                    value=c.value,
+                )
+                for c in expr.conditions
+            ]
+        )
+    if isinstance(expr, LikeWhere):
+        return LikeWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context),
+            pattern=expr.pattern,
+        )
+    if isinstance(expr, InWhere):
+        return InWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context),
+            values=list(expr.values),
+        )
+    if isinstance(expr, BetweenWhere):
+        return BetweenWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context),
+            low=expr.low,
+            high=expr.high,
+        )
+    if isinstance(expr, IsNullWhere):
+        return IsNullWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context)
+        )
+    if isinstance(expr, IsNotNullWhere):
+        return IsNotNullWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context)
+        )
+    if isinstance(expr, NotWhere):
+        return NotWhere(
+            expr=_rewrite_where_cols(expr.expr, scope, context=context)
+        )
+    if isinstance(expr, BoolAnd):
+        return BoolAnd(
+            left=_rewrite_where_cols(expr.left, scope, context=context),
+            right=_rewrite_where_cols(expr.right, scope, context=context),
+        )
+    if isinstance(expr, BoolOr):
+        return BoolOr(
+            left=_rewrite_where_cols(expr.left, scope, context=context),
+            right=_rewrite_where_cols(expr.right, scope, context=context),
+        )
+    if isinstance(expr, AggCompareWhere):
+        agg = expr.aggregate
+        new_col = (
+            _rewrite_col_ref(agg.column, scope, context=context)
+            if agg.column is not None
+            else None
+        )
+        return AggCompareWhere(
+            aggregate=Aggregate(
+                func=agg.func, column=new_col, distinct=agg.distinct
+            ),
+            op=expr.op,
+            value=expr.value,
+        )
+    return expr
+
+
+def _where_corr_set(
+    expr: WhereExpr,
+) -> Optional[set[str]]:
+    """
+    Correlation names referenced by expr, or None if it has no columns
+    (should not happen) / ColCompare spans tables.
+    """
+    cols = _where_columns(expr)
+    if not cols:
+        return set()
+    corrs: set[str] = set()
+    for c in cols:
+        qual, _bare = _split_col(c)
+        if qual is None:
+            return None
+        corrs.add(qual)
+    return corrs
+
+
+def _flatten_and(expr: Optional[WhereExpr]) -> list[WhereExpr]:
+    if expr is None:
+        return []
+    if isinstance(expr, AndWhere):
+        return list(expr.conditions)
+    if isinstance(expr, BoolAnd):
+        return _flatten_and(expr.left) + _flatten_and(expr.right)
+    return [expr]
+
+
+def _combine_and(parts: list[WhereExpr]) -> Optional[WhereExpr]:
+    if not parts:
+        return None
+    result = parts[0]
+    for p in parts[1:]:
+        result = BoolAnd(left=result, right=p)
+    return result
+
+
+def _unqualify_where_for_table(
+    expr: WhereExpr, corr: str
+) -> WhereExpr:
+    """Strip corr. prefix so single-table planner/executor can use it."""
+
+    def strip(ref: str) -> str:
+        qual, col = _split_col(ref)
+        if qual == corr:
+            return col
+        return ref
+
+    if isinstance(expr, EqualWhere):
+        return EqualWhere(column=strip(expr.column), value=expr.value)
+    if isinstance(expr, CompareWhere):
+        return CompareWhere(
+            column=strip(expr.column), op=expr.op, value=expr.value
+        )
+    if isinstance(expr, RangeWhere):
+        return RangeWhere(
+            column=strip(expr.column), low=expr.low, high=expr.high
+        )
+    if isinstance(expr, AndWhere):
+        return AndWhere(
+            conditions=[
+                EqualWhere(column=strip(c.column), value=c.value)
+                for c in expr.conditions
+            ]
+        )
+    if isinstance(expr, LikeWhere):
+        return LikeWhere(column=strip(expr.column), pattern=expr.pattern)
+    if isinstance(expr, InWhere):
+        return InWhere(column=strip(expr.column), values=list(expr.values))
+    if isinstance(expr, BetweenWhere):
+        return BetweenWhere(
+            column=strip(expr.column), low=expr.low, high=expr.high
+        )
+    if isinstance(expr, IsNullWhere):
+        return IsNullWhere(column=strip(expr.column))
+    if isinstance(expr, IsNotNullWhere):
+        return IsNotNullWhere(column=strip(expr.column))
+    if isinstance(expr, NotWhere):
+        return NotWhere(expr=_unqualify_where_for_table(expr.expr, corr))
+    if isinstance(expr, BoolAnd):
+        return BoolAnd(
+            left=_unqualify_where_for_table(expr.left, corr),
+            right=_unqualify_where_for_table(expr.right, corr),
+        )
+    if isinstance(expr, BoolOr):
+        return BoolOr(
+            left=_unqualify_where_for_table(expr.left, corr),
+            right=_unqualify_where_for_table(expr.right, corr),
+        )
+    return expr
+
+
+def _extract_eq_join_keys(
+    on: WhereExpr,
+    left_corrs: set[str],
+    right_corr: str,
+) -> Optional[tuple[str, str]]:
+    """
+    If ON is a single equality between a left-side column and the right
+    table column, return (left_qualified, right_qualified).
+    """
+    if not isinstance(on, ColCompareWhere) or on.op != "=":
+        return None
+    lq, _ = _split_col(on.left)
+    rq, _ = _split_col(on.right)
+    if lq is None or rq is None:
+        return None
+    if rq == right_corr and lq in left_corrs:
+        return on.left, on.right
+    if lq == right_corr and rq in left_corrs:
+        return on.right, on.left
+    return None
+
+
+def _choose_join_algorithm(
+    right_info,
+    right_key_bare: Optional[str],
+    indexes: dict,
+    left_est: int,
+    right_est: int,
+    is_equality: bool,
+) -> tuple[str, str, Optional[str], Optional[str]]:
+    """
+    Return (algorithm, right_access, index_name, build_side).
+    """
+    forced = FORCE_JOIN_ALGORITHM[0]
+    usable_index = None
+    right_access = FULL_TABLE_SCAN
+    if is_equality and right_key_bare is not None:
+        if right_key_bare == right_info.pk_name:
+            usable_index = None
+            right_access = PK_POINT_LOOKUP
+        else:
+            idx = _find_index_on_column(
+                indexes, right_info.name, right_key_bare
+            )
+            if idx is not None:
+                usable_index = idx.name
+                right_access = INDEX_LOOKUP
+
+    if forced is not None:
+        alg = forced
+        build_side = None
+        if alg == HASH_JOIN:
+            build_side = "right" if right_est <= left_est else "left"
+            right_access = FULL_TABLE_SCAN
+        elif alg == INDEX_NESTED_LOOP:
+            # Keep PK / index probe when available; otherwise full scan
+            # of the inner side per outer row (still labeled INL).
+            pass
+        elif alg == NESTED_LOOP:
+            right_access = FULL_TABLE_SCAN
+            usable_index = None
+        return alg, right_access, usable_index, build_side
+
+    if is_equality and right_access in (PK_POINT_LOOKUP, INDEX_LOOKUP):
+        return INDEX_NESTED_LOOP, right_access, usable_index, None
+
+    if is_equality:
+        build_side = "right" if right_est <= left_est else "left"
+        return HASH_JOIN, FULL_TABLE_SCAN, None, build_side
+
+    return NESTED_LOOP, FULL_TABLE_SCAN, None, None
+
+
+def _estimate_join_rows(
+    join_type: str, left_est: int, right_est: int, is_equality: bool
+) -> int:
+    if left_est <= 0:
+        return 0
+    if join_type == "LEFT":
+        if right_est <= 0:
+            return left_est
+        if is_equality:
+            return max(left_est, left_est * right_est // max(right_est, 1))
+        return max(left_est, left_est * right_est)
+    if right_est <= 0:
+        return 0
+    if is_equality:
+        return max(1, left_est * right_est // max(left_est, right_est, 1))
+    return max(1, left_est * right_est)
+
+
+def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
+    scope = _build_scope(stmt, tables)
+    left_corr, left_table, left_info = scope[0]
+
+    # Rewrite all column refs to qualified form and validate.
+    rewritten_joins: list[JoinClause] = []
+    for j in stmt.joins:
+        on = _rewrite_where_cols(j.on, scope, context="JOIN ON")
+        assert on is not None
+        rewritten_joins.append(
+            JoinClause(
+                join_type=j.join_type,
+                table=j.table,
+                alias=j.alias,
+                on=on,
+            )
+        )
+
+    where = _rewrite_where_cols(stmt.where, scope, context="WHERE")
+
+    # Validate / rewrite projection, group, order, aggregates.
+    _validate_join_projection(stmt, scope)
+    group_by = None
+    if stmt.group_by is not None:
+        group_by = [
+            _rewrite_col_ref(c, scope, context="GROUP BY")
+            for c in stmt.group_by
+        ]
+        _validate_join_group_by(stmt, scope, group_by)
+
+    having = _rewrite_where_cols(stmt.having, scope, context="HAVING")
+    if stmt.order_by is not None and stmt.order_by.aggregate is None:
+        # May be alias or column — resolve columns when possible.
+        try:
+            ob_col = _rewrite_col_ref(
+                stmt.order_by.column, scope, context="ORDER BY"
+            )
+            order_by = OrderBy(
+                column=ob_col,
+                direction=stmt.order_by.direction,
+                aggregate=stmt.order_by.aggregate,
+            )
+        except SQLSyntaxError:
+            # Alias / aggregate label — leave as-is; checked later.
+            order_by = stmt.order_by
+    else:
+        order_by = stmt.order_by
+
+    # Push single-table conjuncts from WHERE.
+    pushed: dict[str, list[WhereExpr]] = {c: [] for c, _, _ in scope}
+    residual: list[WhereExpr] = []
+    right_corrs = {_corr_name(j.table, j.alias) for j in rewritten_joins}
+    left_join_rights = {
+        _corr_name(j.table, j.alias)
+        for j in rewritten_joins
+        if j.join_type == "LEFT"
+    }
+
+    for part in _flatten_and(where):
+        corrs = _where_corr_set(part)
+        if corrs is not None and len(corrs) == 1:
+            (only,) = tuple(corrs)
+            # Do not push WHERE on the nullable side of a LEFT JOIN
+            # (would turn it into INNER).
+            if only in left_join_rights:
+                residual.append(part)
+            else:
+                pushed[only].append(part)
+        else:
+            residual.append(part)
+
+    pushed_filters: dict[str, WhereExpr] = {}
+    for corr, parts in pushed.items():
+        combined = _combine_and(parts)
+        if combined is not None:
+            pushed_filters[corr] = combined
+
+    left_push = pushed_filters.get(left_corr)
+    left_where = (
+        _unqualify_where_for_table(left_push, left_corr)
+        if left_push is not None
+        else None
+    )
+    left_plan = _plan_for(left_table, left_where, tables, indexes)
+
+    join_plans: list[JoinPlan] = []
+    running_est = left_plan.estimated_rows
+    known_corrs = {left_corr}
+
+    for jclause in rewritten_joins:
+        r_corr = _corr_name(jclause.table, jclause.alias)
+        r_info = tables[jclause.table]
+        keys = _extract_eq_join_keys(
+            jclause.on, known_corrs, r_corr
+        )
+        is_eq = keys is not None
+        left_key = keys[0] if keys else None
+        right_key = keys[1] if keys else None
+        right_bare = _split_col(right_key)[1] if right_key else None
+
+        r_push = pushed_filters.get(r_corr)
+        # Estimate right side with pushdown (INNER only reaches here with push).
+        if r_push is not None:
+            r_scan = _plan_for(
+                jclause.table,
+                _unqualify_where_for_table(r_push, r_corr),
+                tables,
+                indexes,
+            )
+            right_est = r_scan.estimated_rows
+        else:
+            right_est = r_info.row_count
+
+        alg, r_access, idx_name, build_side = _choose_join_algorithm(
+            r_info,
+            right_bare,
+            indexes,
+            running_est,
+            right_est,
+            is_eq,
+        )
+        # LEFT JOIN must preserve the left side — always build the right.
+        if alg == HASH_JOIN and jclause.join_type == "LEFT":
+            build_side = "right"
+        out_est = _estimate_join_rows(
+            jclause.join_type, running_est, right_est, is_eq
+        )
+        join_plans.append(
+            JoinPlan(
+                join_type=jclause.join_type,
+                algorithm=alg,
+                right_table=jclause.table,
+                right_alias=r_corr,
+                on=jclause.on,
+                right_access=r_access,
+                right_index=idx_name,
+                left_key=left_key,
+                right_key=right_key,
+                build_side=build_side,
+                estimated_rows=out_est,
+                pushed_where=r_push,
+            )
+        )
+        running_est = out_est
+        known_corrs.add(r_corr)
+
+    residual_where = _combine_and(residual)
+
+    # Rewrite select_list / select_items / aggregate to qualified names.
+    new_select_list = None
+    if stmt.select_list is not None:
+        new_select_list = [
+            (
+                _rewrite_col_ref(col, scope, context="SELECT"),
+                alias,
+            )
+            for col, alias in stmt.select_list
+        ]
+    new_select_items = None
+    if stmt.select_items is not None:
+        new_select_items = []
+        for item in stmt.select_items:
+            if item.aggregate is not None:
+                agg = item.aggregate
+                ncol = (
+                    _rewrite_col_ref(agg.column, scope, context="SELECT")
+                    if agg.column is not None
+                    else None
+                )
+                new_select_items.append(
+                    SelectItem(
+                        aggregate=Aggregate(
+                            func=agg.func,
+                            column=ncol,
+                            distinct=agg.distinct,
+                        ),
+                        alias=item.alias,
+                    )
+                )
+            else:
+                assert item.column is not None
+                new_select_items.append(
+                    SelectItem(
+                        column=_rewrite_col_ref(
+                            item.column, scope, context="SELECT"
+                        ),
+                        alias=item.alias,
+                    )
+                )
+    new_aggregate = None
+    if stmt.aggregate is not None:
+        agg = stmt.aggregate
+        ncol = (
+            _rewrite_col_ref(agg.column, scope, context="SELECT")
+            if agg.column is not None
+            else None
+        )
+        new_aggregate = Aggregate(
+            func=agg.func, column=ncol, distinct=agg.distinct
+        )
+
+    # Mutate a shallow copy of stmt fields onto the plan via a temp Select
+    # for _with_select_extras / needs_sort.
+    plan_stmt = Select(
+        table=stmt.table,
+        where=residual_where,
+        select_list=new_select_list,
+        aggregate=new_aggregate,
+        select_items=new_select_items,
+        distinct=stmt.distinct,
+        group_by=group_by,
+        having=having,
+        order_by=order_by,
+        limit=stmt.limit,
+        table_alias=stmt.table_alias,
+        joins=rewritten_joins,
+    )
+
+    output_names = _join_output_names(plan_stmt, scope)
+    needs_sort = _join_order_needs_sort(plan_stmt, scope, output_names)
+
+    plan = Plan(
+        access_method=left_plan.access_method,
+        table=left_table,
+        condition=left_plan.condition,
+        estimated_rows=running_est,
+        index_name=left_plan.index_name,
+        filters=list(left_plan.filters),
+        where_filter=residual_where,
+        table_alias=left_corr,
+        joins=join_plans,
+        pushed_filters=pushed_filters,
+        join_order=[c for c, _, _ in scope],
+        aggregate=new_aggregate,
+        base_estimated_rows=left_plan.estimated_rows,
+    )
+    # Attach left pushdown for executor (qualified form in pushed_filters).
+    if left_push is not None and left_corr not in plan.pushed_filters:
+        plan.pushed_filters[left_corr] = left_push
+
+    plan = _with_select_extras(plan, plan_stmt, needs_sort)
+
+    if group_by is not None or _multi_agg_select(plan_stmt):
+        scan_est = plan.estimated_rows
+        plan.estimated_groups = (
+            max(1, scan_est // 3) if scan_est > 0 else 0
+        )
+    elif new_aggregate is not None:
+        plan.estimated_rows = 1
+
+    if (
+        stmt.limit is not None
+        and plan.aggregate is None
+        and plan.group_by is None
+        and not _multi_agg_select(plan_stmt)
+    ):
+        plan.estimated_rows = min(plan.estimated_rows, stmt.limit)
+
+    return plan
+
+
+def _validate_join_projection(
+    stmt: Select, scope: list[tuple[str, str, object]]
+) -> None:
+    if stmt.select_list is not None:
+        for col, _alias in stmt.select_list:
+            _resolve_column(col, scope, context="SELECT")
+    if stmt.select_items is not None:
+        for item in stmt.select_items:
+            if item.column is not None:
+                _resolve_column(item.column, scope, context="SELECT")
+            if item.aggregate is not None and item.aggregate.column is not None:
+                _resolve_column(
+                    item.aggregate.column, scope, context="SELECT"
+                )
+                _validate_join_aggregate(item.aggregate, scope)
+    if stmt.aggregate is not None:
+        _validate_join_aggregate(stmt.aggregate, scope)
+
+
+def _validate_join_aggregate(
+    agg: Aggregate, scope: list[tuple[str, str, object]]
+) -> None:
+    if agg.column is None:
+        return
+    _corr, col, info = _resolve_column(agg.column, scope, context="SELECT")
+    if agg.func in ("SUM", "AVG"):
+        col_type = dict(info.columns)[col]
+        if col_type not in ("INT", "REAL"):
+            raise SQLSyntaxError(
+                f"{agg.func} requires INT or REAL column, "
+                f"got {col_type} for {agg.column!r}"
+            )
+
+
+def _validate_join_group_by(
+    stmt: Select,
+    scope: list[tuple[str, str, object]],
+    group_by: list[str],
+) -> None:
+    group_set = set(group_by)
+    plain_cols: list[str] = []
+    if stmt.select_items is not None:
+        for item in stmt.select_items:
+            if item.aggregate is None and item.column is not None:
+                plain_cols.append(
+                    _rewrite_col_ref(item.column, scope, context="SELECT")
+                )
+    elif stmt.select_list is not None:
+        plain_cols = [
+            _rewrite_col_ref(col, scope, context="SELECT")
+            for col, _a in stmt.select_list
+        ]
+    elif stmt.select_list is None and stmt.aggregate is None:
+        # SELECT * GROUP BY — every column must be grouped (rare).
+        for corr, _t, info in scope:
+            for col in info.col_names:
+                plain_cols.append(_qualify(corr, col))
+
+    for col in plain_cols:
+        if col not in group_set:
+            raise SQLSyntaxError(
+                f"Column {col!r} must appear in GROUP BY"
+            )
+
+
+def _bare_output_name(col: str) -> str:
+    if "." in col:
+        return col.split(".", 1)[1]
+    return col
+
+
+def _join_output_names(
+    stmt: Select, scope: list[tuple[str, str, object]]
+) -> list[str]:
+    if stmt.select_items is not None:
+        names: list[str] = []
+        for item in stmt.select_items:
+            if item.alias is not None:
+                names.append(item.alias)
+            elif item.aggregate is not None:
+                names.append(aggregate_label(item.aggregate))
+            else:
+                assert item.column is not None
+                names.append(_bare_output_name(item.column))
+        return names
+    if stmt.aggregate is not None:
+        return [aggregate_label(stmt.aggregate)]
+    if stmt.select_list is not None:
+        return [
+            alias if alias is not None else _bare_output_name(col)
+            for col, alias in stmt.select_list
+        ]
+    # SELECT *
+    names = []
+    bare_counts: dict[str, int] = {}
+    for _corr, _t, info in scope:
+        for col in info.col_names:
+            bare_counts[col] = bare_counts.get(col, 0) + 1
+    for corr, _t, info in scope:
+        for col in info.col_names:
+            if bare_counts[col] > 1:
+                names.append(_qualify(corr, col))
+            else:
+                names.append(col)
+    return names
+
+
+def _join_order_needs_sort(
+    stmt: Select,
+    scope: list[tuple[str, str, object]],
+    output_names: list[str],
+) -> bool:
+    if stmt.order_by is None:
+        return False
+    if stmt.order_by.aggregate is not None:
+        return True
+    name = stmt.order_by.column
+    if name in output_names:
+        return True
+    # Qualified base column — joins are not PK-ordered overall.
+    try:
+        _resolve_column(name, scope, context="ORDER BY")
+        return True
+    except SQLSyntaxError:
+        if name not in output_names:
+            raise
+        return True
 
 
 def _validate_one_aggregate(agg: Aggregate, info) -> None:
@@ -391,6 +1205,7 @@ def _with_select_extras(
     plan.group_by = stmt.group_by
     plan.having = stmt.having
     plan.select_items = stmt.select_items
+    plan.select_list = stmt.select_list
     grouped = stmt.group_by is not None or _multi_agg_select(stmt)
     if (
         stmt.limit is not None
@@ -589,6 +1404,8 @@ def _where_columns(expr: WhereExpr) -> list[str]:
         ),
     ):
         return [expr.column]
+    if isinstance(expr, ColCompareWhere):
+        return [expr.left, expr.right]
     if isinstance(expr, (InWhere, BetweenWhere, RangeWhere)):
         return [expr.column]
     if isinstance(expr, AndWhere):
@@ -600,6 +1417,10 @@ def _where_columns(expr: WhereExpr) -> list[str]:
         return _where_columns(expr.expr)
     if isinstance(expr, (BoolAnd, BoolOr)):
         return _where_columns(expr.left) + _where_columns(expr.right)
+    if isinstance(expr, AggCompareWhere):
+        if expr.aggregate.column is not None:
+            return [expr.aggregate.column]
+        return []
     return []
 
 
@@ -861,9 +1682,13 @@ def format_plan_lines(plan: Plan) -> list[str]:
     Readable lines for EXPLAIN / the CLI.
 
     Always includes Plan / Condition / Estimated rows.  Optionally adds
-    Group, Having, Distinct, Aggregate, Order (no sort | SORT), and Limit.
-    INDEX_LOOKUP includes the index name: "using idx_name".
+    Group, Having, Distinct, Aggregate, Order (no sort | SORT), Limit,
+    and Estimated groups.  INDEX_LOOKUP includes the index name.
+    Join plans list join order, per-table access, and each algorithm.
     """
+    if plan.joins:
+        return _format_join_plan_lines(plan)
+
     if (
         plan.access_method == INDEX_LOOKUP
         and plan.index_name is not None
@@ -932,4 +1757,119 @@ def format_plan_lines(plan: Plan) -> list[str]:
     # is scored (fixed fractions / window width; ignores residual
     # selectivity).
     lines.append(f"Estimated rows: ~{plan.estimated_rows}")
+    if plan.estimated_groups is not None:
+        lines.append(f"Estimated groups: ~{plan.estimated_groups}")
     return lines
+
+
+def _format_join_plan_lines(plan: Plan) -> list[str]:
+    """EXPLAIN lines for a multi-table join plan."""
+    primary_alg = plan.joins[0].algorithm if plan.joins else NESTED_LOOP
+    lines = [f"Plan: {primary_alg}"]
+
+    def _label(corr: str, table: str) -> str:
+        if corr == table:
+            return table
+        return f"{table} {corr}"
+
+    left_corr = plan.table_alias or plan.table
+    order_parts = [_label(left_corr, plan.table)]
+    for jp in plan.joins:
+        order_parts.append(_label(jp.right_alias, jp.right_table))
+    lines.append(f"Join order: {' -> '.join(order_parts)}")
+
+    left_access = plan.access_method
+    if (
+        left_access == INDEX_LOOKUP
+        and plan.index_name is not None
+    ):
+        left_detail = f"{left_access} using {plan.index_name}"
+    else:
+        left_detail = left_access
+    left_push = plan.pushed_filters.get(left_corr)
+    left_cond = (
+        format_where_expr(
+            _unqualify_where_for_table(left_push, left_corr)
+        )
+        if left_push is not None
+        else "(none)"
+    )
+    left_est = (
+        plan.base_estimated_rows
+        if plan.base_estimated_rows is not None
+        else plan.estimated_rows
+    )
+    lines.append(
+        f"  {_label(left_corr, plan.table)}: {left_detail} "
+        f"Condition: {left_cond} "
+        f"Estimated rows: ~{left_est}"
+    )
+
+    for jp in plan.joins:
+        on_text = format_where_expr(jp.on)
+        access = jp.right_access
+        if access == INDEX_LOOKUP and jp.right_index is not None:
+            access_detail = f"{access} using {jp.right_index}"
+        else:
+            access_detail = access
+        push_txt = ""
+        if jp.pushed_where is not None:
+            push_txt = (
+                f" Pushdown: "
+                f"{format_where_expr(jp.pushed_where)}"
+            )
+        build_txt = ""
+        if jp.algorithm == HASH_JOIN and jp.build_side is not None:
+            build_txt = f" Build: {jp.build_side}"
+        lines.append(
+            f"  JOIN {_label(jp.right_alias, jp.right_table)}: "
+            f"{jp.algorithm} ({jp.join_type}) "
+            f"ON {on_text} [{access_detail}]{build_txt}{push_txt} "
+            f"Estimated rows: ~{jp.estimated_rows}"
+        )
+
+    if plan.where_filter is not None:
+        lines.append(
+            f"Condition: {format_where_expr(plan.where_filter)}"
+        )
+    else:
+        lines.append("Condition: (none)")
+
+    if plan.group_by is not None:
+        keys = ", ".join(plan.group_by)
+        lines.append(f"Group: hash aggregate by {keys}")
+    elif plan.select_items is not None and any(
+        it.aggregate is not None for it in plan.select_items
+    ):
+        if plan.aggregate is None or len(
+            [it for it in plan.select_items if it.aggregate is not None]
+        ) > 1:
+            lines.append("Group: hash aggregate")
+
+    if plan.having is not None:
+        lines.append(f"Having: {format_where_expr(plan.having)}")
+
+    if plan.distinct:
+        lines.append("Distinct: yes")
+
+    if plan.aggregate is not None and plan.group_by is None:
+        lines.append(
+            f"Aggregate: {_format_aggregate(plan.aggregate)} (scan)"
+        )
+
+    if plan.order_by is not None:
+        sort_note = "SORT" if plan.needs_sort else "no sort"
+        lines.append(
+            f"Order: {plan.order_by.column} "
+            f"{plan.order_by.direction} ({sort_note})"
+        )
+
+    if plan.limit is not None:
+        lines.append(f"Limit: {plan.limit}")
+
+    lines.append(f"Estimated rows: ~{plan.estimated_rows}")
+    if plan.estimated_groups is not None:
+        lines.append(f"Estimated groups: ~{plan.estimated_groups}")
+    return lines
+
+
