@@ -206,31 +206,21 @@
       min-height: 220px;
     }
 
+    #tree-canvas {
+      position: relative;
+      min-width: 100%;
+      min-height: 200px;
+    }
+
     #tree-svg {
-      display: block;
+      position: absolute;
+      left: 0;
+      top: 0;
       width: 100%;
-      height: auto;
-      max-width: none;
+      height: 100%;
+      overflow: visible;
+      pointer-events: none;
     }
-
-    #tree-svg text {
-      font-family: Consolas, "Courier New", monospace;
-      font-size: 11px;
-      fill: var(--ink);
-    }
-
-    #tree-svg .page-label {
-      font-size: 10px;
-      fill: var(--muted);
-    }
-
-    #tree-svg .node-box {
-      stroke: var(--node-stroke);
-      stroke-width: 1.25;
-    }
-
-    #tree-svg .node-box.leaf { fill: var(--leaf); }
-    #tree-svg .node-box.internal { fill: var(--internal); }
 
     #tree-svg .edge,
     #tree-svg .leaf-link {
@@ -242,6 +232,34 @@
     #tree-svg .leaf-link {
       stroke-dasharray: 4 3;
       marker-end: url(#arrowhead);
+    }
+
+    .tree-node {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: max-content;
+      max-width: none;
+      padding: 8px 14px;
+      white-space: nowrap;
+      font-family: Consolas, "Courier New", monospace;
+      border: 1.25px solid var(--node-stroke);
+      border-radius: 3px;
+      line-height: 1.25;
+      box-sizing: border-box;
+    }
+
+    .tree-node.leaf { background: var(--leaf); }
+    .tree-node.internal { background: var(--internal); }
+
+    .tree-node .page-label {
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .tree-node .keys-label {
+      font-size: 11px;
+      color: var(--ink);
     }
 
     /* Phone and up: Messages + Results stack; SQL/tree full width. */
@@ -309,7 +327,9 @@
       </div>
       <div id="tree-note"></div>
       <div id="tree-svg-wrap">
-        <svg id="tree-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div id="tree-canvas">
+          <svg id="tree-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
       </div>
     </section>
   </main>
@@ -319,16 +339,9 @@
       "use strict";
 
       var MAX_NODES = 200;
-      var MIN_BOX_W = 72;
-      var MAX_BOX_W = 180;
-      var BOX_H = 46;
-      var BOX_PAD_X = 8;
       var H_GAP = 24;
       var V_GAP = 70;
       var PAD = 24;
-      var KEY_FONT_MAX = 11;
-      var KEY_FONT_MIN = 8;
-      var PAGE_FONT = 10;
 
       var sqlBox = document.getElementById("sql");
       var runBtn = document.getElementById("run-btn");
@@ -337,10 +350,8 @@
       var tableSelect = document.getElementById("table-select");
       var sampleBtn = document.getElementById("sample-btn");
       var treeNote = document.getElementById("tree-note");
+      var treeCanvas = document.getElementById("tree-canvas");
       var treeSvg = document.getElementById("tree-svg");
-
-      var measureCanvas = document.createElement("canvas");
-      var measureCtx = measureCanvas.getContext("2d");
 
       function setMessage(text, isError) {
         messages.textContent = text || "";
@@ -388,82 +399,35 @@
         return head + ", ... , " + tail;
       }
 
-      function measureText(text, fontSize) {
-        measureCtx.font =
-          fontSize + 'px Consolas, "Courier New", monospace';
-        return measureCtx.measureText(text || "").width;
-      }
-
-      function fitTextToWidth(text, maxWidth, maxFont, minFont) {
-        var fontSize = maxFont;
-        var content = text || "";
-        while (fontSize > minFont && measureText(content, fontSize) > maxWidth) {
-          fontSize -= 1;
-        }
-        if (measureText(content, fontSize) <= maxWidth) {
-          return {
-            text: content,
-            fontSize: fontSize,
-            width: measureText(content, fontSize)
-          };
-        }
-        var ellipsis = "...";
-        if (measureText(ellipsis, fontSize) > maxWidth) {
-          return { text: ellipsis, fontSize: fontSize, width: measureText(ellipsis, fontSize) };
-        }
-        var lo = 0;
-        var hi = content.length;
-        while (lo < hi) {
-          var mid = Math.ceil((lo + hi) / 2);
-          var candidate = content.slice(0, mid) + ellipsis;
-          if (measureText(candidate, fontSize) <= maxWidth) {
-            lo = mid;
-          } else {
-            hi = mid - 1;
-          }
-        }
-        var finalText = lo > 0 ? content.slice(0, lo) + ellipsis : ellipsis;
-        return {
-          text: finalText,
-          fontSize: fontSize,
-          width: measureText(finalText, fontSize)
-        };
-      }
-
-      function nodeLayout(n) {
-        var pageRaw = "p" + n.page + " · " + n.type;
-        var keysRaw = truncateKeys(n.keys);
-        var innerMax = MAX_BOX_W - BOX_PAD_X * 2;
-        var pageFit = fitTextToWidth(pageRaw, innerMax, PAGE_FONT, PAGE_FONT);
-        var keysFit = fitTextToWidth(keysRaw, innerMax, KEY_FONT_MAX, KEY_FONT_MIN);
-        var contentW = Math.max(pageFit.width, keysFit.width);
-        var boxW = Math.ceil(
-          Math.max(MIN_BOX_W, Math.min(MAX_BOX_W, contentW + BOX_PAD_X * 2))
-        );
-        // Re-fit against the final inner width so text never spills the box.
-        var finalInner = boxW - BOX_PAD_X * 2;
-        pageFit = fitTextToWidth(pageRaw, finalInner, PAGE_FONT, PAGE_FONT);
-        keysFit = fitTextToWidth(keysRaw, finalInner, KEY_FONT_MAX, KEY_FONT_MIN);
-        return {
-          w: boxW,
-          h: BOX_H,
-          pageText: pageFit.text,
-          pageFont: pageFit.fontSize,
-          keysText: keysFit.text,
-          keysFont: keysFit.fontSize
-        };
-      }
-
       function clearTree() {
         while (treeSvg.firstChild) {
           treeSvg.removeChild(treeSvg.firstChild);
         }
-        treeSvg.removeAttribute("viewBox");
-        treeSvg.removeAttribute("preserveAspectRatio");
-        treeSvg.style.minWidth = "";
-        treeSvg.setAttribute("width", "100%");
-        treeSvg.removeAttribute("height");
+        var nodes = treeCanvas.querySelectorAll(".tree-node");
+        for (var i = 0; i < nodes.length; i++) {
+          treeCanvas.removeChild(nodes[i]);
+        }
+        treeCanvas.style.width = "";
+        treeCanvas.style.height = "";
         treeNote.textContent = "";
+      }
+
+      function makeNodeEl(n) {
+        var el = document.createElement("div");
+        el.className = "tree-node " + n.type;
+        el.setAttribute("data-page", String(n.page));
+
+        var pageLabel = document.createElement("div");
+        pageLabel.className = "page-label";
+        pageLabel.textContent = "p" + n.page + " · " + n.type;
+
+        var keysLabel = document.createElement("div");
+        keysLabel.className = "keys-label";
+        keysLabel.textContent = truncateKeys(n.keys);
+
+        el.appendChild(pageLabel);
+        el.appendChild(keysLabel);
+        return el;
       }
 
       function drawTree(data) {
@@ -540,9 +504,22 @@
           levels[d].push(n);
         });
 
-        var layouts = {};
+        // Browser-sized HTML nodes: insert first, then measure real boxes.
+        var elByPage = {};
         nodes.forEach(function (n) {
-          layouts[n.page] = nodeLayout(n);
+          var el = makeNodeEl(n);
+          treeCanvas.appendChild(el);
+          elByPage[n.page] = el;
+        });
+
+        var layouts = {};
+        var maxBoxH = 1;
+        nodes.forEach(function (n) {
+          var rect = elByPage[n.page].getBoundingClientRect();
+          var w = rect.width;
+          var h = rect.height;
+          layouts[n.page] = { w: w, h: h };
+          if (h > maxBoxH) maxBoxH = h;
         });
 
         function rowWidth(rowNodes) {
@@ -561,20 +538,19 @@
           if (w > maxLevelWidth) maxLevelWidth = w;
         });
 
-        var svgW = maxLevelWidth + PAD * 2;
+        var canvasW = maxLevelWidth + PAD * 2;
         var internalRows = levels.length;
-        var svgH = PAD * 2 + internalRows * (BOX_H + V_GAP) + BOX_H;
+        var canvasH = PAD * 2 + internalRows * (maxBoxH + V_GAP) + maxBoxH;
         if (internalRows === 0 && leafOrder.length) {
-          svgH = PAD * 2 + BOX_H;
+          canvasH = PAD * 2 + maxBoxH;
+        }
+        // Room under leaves for next-leaf curves.
+        if (leafOrder.length > 1) {
+          canvasH += 28;
         }
 
-        treeSvg.setAttribute("viewBox", "0 0 " + svgW + " " + svgH);
-        treeSvg.setAttribute("preserveAspectRatio", "xMidYMin meet");
-        treeSvg.setAttribute("width", "100%");
-        treeSvg.removeAttribute("height");
-        // Keep a readable intrinsic size so a wide tree scrolls inside the wrap
-        // instead of shrinking text to unreadability or stretching the page.
-        treeSvg.style.minWidth = svgW + "px";
+        treeCanvas.style.width = canvasW + "px";
+        treeCanvas.style.height = canvasH + "px";
 
         // Arrow marker for leaf links.
         var defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
@@ -598,20 +574,23 @@
           var count = rowNodes.length;
           if (!count) return;
           var rowW = rowWidth(rowNodes);
-          var startX = (svgW - rowW) / 2;
+          var startX = (canvasW - rowW) / 2;
           var x = startX;
           rowNodes.forEach(function (n) {
             var layout = layouts[n.page];
             positions[n.page] = { x: x, y: y, w: layout.w, h: layout.h };
+            var el = elByPage[n.page];
+            el.style.left = x + "px";
+            el.style.top = y + "px";
             x += layout.w + H_GAP;
           });
         }
 
         levels.forEach(function (lvl, di) {
-          placeRow(lvl, PAD + di * (BOX_H + V_GAP));
+          placeRow(lvl, PAD + di * (maxBoxH + V_GAP));
         });
 
-        var leafY = PAD + internalRows * (BOX_H + V_GAP);
+        var leafY = PAD + internalRows * (maxBoxH + V_GAP);
         if (internalRows === 0) leafY = PAD;
         placeRow(leafOrder, leafY);
 
@@ -650,56 +629,6 @@
             x2 + " " + (to.y + to.h / 2)
           );
           treeSvg.appendChild(path);
-        });
-
-        // Draw node boxes on top of edges.
-        nodes.forEach(function (n) {
-          var pos = positions[n.page];
-          var layout = layouts[n.page];
-          if (!pos || !layout) return;
-          var g = document.createElementNS("http://www.w3.org/2000/svg", "g");
-
-          var clipId = "clip-p" + n.page;
-          var clipPath = document.createElementNS("http://www.w3.org/2000/svg", "clipPath");
-          clipPath.setAttribute("id", clipId);
-          var clipRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-          clipRect.setAttribute("x", String(pos.x));
-          clipRect.setAttribute("y", String(pos.y));
-          clipRect.setAttribute("width", String(pos.w));
-          clipRect.setAttribute("height", String(pos.h));
-          clipRect.setAttribute("rx", "3");
-          clipPath.appendChild(clipRect);
-          defs.appendChild(clipPath);
-
-          var rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-          rect.setAttribute("class", "node-box " + n.type);
-          rect.setAttribute("x", String(pos.x));
-          rect.setAttribute("y", String(pos.y));
-          rect.setAttribute("width", String(pos.w));
-          rect.setAttribute("height", String(pos.h));
-          rect.setAttribute("rx", "3");
-          g.appendChild(rect);
-
-          var textGroup = document.createElementNS("http://www.w3.org/2000/svg", "g");
-          textGroup.setAttribute("clip-path", "url(#" + clipId + ")");
-
-          var pageLabel = document.createElementNS("http://www.w3.org/2000/svg", "text");
-          pageLabel.setAttribute("class", "page-label");
-          pageLabel.setAttribute("x", String(pos.x + BOX_PAD_X));
-          pageLabel.setAttribute("y", String(pos.y + 15));
-          pageLabel.setAttribute("font-size", String(layout.pageFont));
-          pageLabel.textContent = layout.pageText;
-          textGroup.appendChild(pageLabel);
-
-          var keysLabel = document.createElementNS("http://www.w3.org/2000/svg", "text");
-          keysLabel.setAttribute("x", String(pos.x + BOX_PAD_X));
-          keysLabel.setAttribute("y", String(pos.y + 33));
-          keysLabel.setAttribute("font-size", String(layout.keysFont));
-          keysLabel.textContent = layout.keysText;
-          textGroup.appendChild(keysLabel);
-
-          g.appendChild(textGroup);
-          treeSvg.appendChild(g);
         });
       }
 
