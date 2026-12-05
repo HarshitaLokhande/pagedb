@@ -33,6 +33,8 @@ from pagedb_core.indexutil import (
     make_index_key,
     pk_from_index_key,
 )
+from dataclasses import dataclass, replace
+
 from pagedb_core.parser import (
     Aggregate,
     AggCompareSubqueryWhere,
@@ -53,6 +55,7 @@ from pagedb_core.parser import (
     DropIndex,
     DropTable,
     EqualWhere,
+    ExistsWhere,
     Explain,
     InSubqueryWhere,
     InWhere,
@@ -81,6 +84,7 @@ from pagedb_core.planner import (
     PK_LAST,
     PK_POINT_LOOKUP,
     PK_RANGE_SCAN,
+    CorrParam,
     JoinPlan,
     Plan,
     ROW_COUNT,
@@ -94,6 +98,18 @@ from pagedb_core.planner import (
 
 # id(Select) → SubqueryPlan for the current statement.
 SubqueryMap = dict[int, SubqueryPlan]
+
+
+@dataclass
+class SubqueryRuntime:
+    """Open catalog handles needed to re-run correlated subqueries."""
+
+    tables: dict
+    trees: dict
+    indexes: dict
+    index_trees: dict
+
+
 from pagedb_core.rowcodec import decode_row, encode_row
 
 
@@ -452,6 +468,121 @@ def _subquery_map_from_plan(plan: Plan) -> SubqueryMap:
     return mapping
 
 
+def _bind_value(value: object, outer_env: dict[str, object]) -> object:
+    if isinstance(value, CorrParam):
+        key = f"{value.corr}.{value.column}"
+        if key not in outer_env:
+            raise SQLSyntaxError(
+                f"Internal error: unbound correlation {key!r}"
+            )
+        return outer_env[key]
+    return value
+
+
+def _bind_where_corr(
+    expr: Optional[WhereExpr], outer_env: dict[str, object]
+) -> Optional[WhereExpr]:
+    """Replace CorrParam placeholders with literals from outer_env."""
+    if expr is None:
+        return None
+    if isinstance(expr, EqualWhere):
+        return EqualWhere(
+            column=expr.column,
+            value=_bind_value(expr.value, outer_env),
+        )
+    if isinstance(expr, CompareWhere):
+        return CompareWhere(
+            column=expr.column,
+            op=expr.op,
+            value=_bind_value(expr.value, outer_env),
+        )
+    if isinstance(expr, RangeWhere):
+        return RangeWhere(
+            column=expr.column, low=expr.low, high=expr.high
+        )
+    if isinstance(expr, AndWhere):
+        return AndWhere(
+            conditions=[
+                EqualWhere(
+                    column=c.column,
+                    value=_bind_value(c.value, outer_env),
+                )
+                for c in expr.conditions
+            ]
+        )
+    if isinstance(expr, LikeWhere):
+        return expr
+    if isinstance(expr, InWhere):
+        return expr
+    if isinstance(expr, BetweenWhere):
+        return expr
+    if isinstance(expr, (IsNullWhere, IsNotNullWhere)):
+        return expr
+    if isinstance(expr, ColCompareWhere):
+        return expr
+    if isinstance(expr, NotWhere):
+        return NotWhere(expr=_bind_where_corr(expr.expr, outer_env))
+    if isinstance(expr, BoolAnd):
+        return BoolAnd(
+            left=_bind_where_corr(expr.left, outer_env),
+            right=_bind_where_corr(expr.right, outer_env),
+        )
+    if isinstance(expr, BoolOr):
+        return BoolOr(
+            left=_bind_where_corr(expr.left, outer_env),
+            right=_bind_where_corr(expr.right, outer_env),
+        )
+    if isinstance(
+        expr, (CompareSubqueryWhere, InSubqueryWhere, ExistsWhere)
+    ):
+        return expr
+    return expr
+
+
+def _bind_plan_corr(plan: Plan, outer_env: dict[str, object]) -> Plan:
+    """Shallow-copy plan with CorrParam values bound for this outer row."""
+    cond = plan.condition
+    if isinstance(cond, EqualWhere):
+        cond = EqualWhere(
+            column=cond.column,
+            value=_bind_value(cond.value, outer_env),
+        )
+    elif isinstance(cond, RangeWhere):
+        cond = RangeWhere(
+            column=cond.column, low=cond.low, high=cond.high
+        )
+    filters = [
+        EqualWhere(
+            column=f.column, value=_bind_value(f.value, outer_env)
+        )
+        for f in plan.filters
+    ]
+    return replace(
+        plan,
+        condition=cond,
+        filters=filters,
+        where_filter=_bind_where_corr(plan.where_filter, outer_env),
+    )
+
+
+def _extend_outer_env(
+    base: Optional[dict[str, object]],
+    corr: str,
+    col_names: list[str],
+    row: tuple,
+) -> dict[str, object]:
+    env = dict(base or {})
+    for i, c in enumerate(col_names):
+        env[f"{corr}.{c}"] = row[i]
+    return env
+
+
+def _outer_env_from_row(
+    corr: str, col_names: list[str], row: tuple
+) -> dict[str, object]:
+    return _extend_outer_env(None, corr, col_names, row)
+
+
 def _materialize_subqueries(
     plan: Plan,
     tables: dict[str, TableInfo],
@@ -462,38 +593,176 @@ def _materialize_subqueries(
     """
     Evaluate every uncorrelated subquery once and cache on SubqueryPlan.
 
-    Nested subqueries are materialized before their parent.  The same
-    Plan object EXPLAIN showed is the one we execute.
+    Correlated subqueries are skipped (run per outer row).  Nested
+    uncorrelated subqueries are materialized before their parent.
     """
     for sq in plan.subqueries:
         # Depth-first: nested plans first.
         _materialize_subqueries(
             sq.plan, tables, trees, indexes, index_trees
         )
+        if sq.correlated:
+            continue
         if sq.cached:
             continue
-        result = _execute_planned_select(
-            sq.select,
-            sq.plan,
+        if sq.kind == "exists":
+            rows = _run_subquery_rows(
+                sq,
+                tables,
+                trees,
+                indexes,
+                index_trees,
+                outer_env=None,
+                stop_after=1,
+            )
+            sq.cached_exists = len(rows) > 0
+            sq.cached_scalar = None
+            sq.cached_values = None
+        else:
+            rows = _run_subquery_rows(
+                sq,
+                tables,
+                trees,
+                indexes,
+                index_trees,
+                outer_env=None,
+                stop_after=None,
+            )
+            if sq.kind == "scalar":
+                if len(rows) > 1:
+                    raise SQLSyntaxError(
+                        "Scalar subquery returned more than one row"
+                    )
+                sq.cached_scalar = rows[0][0] if rows else None
+                sq.cached_values = None
+            else:
+                sq.cached_values = [row[0] for row in rows]
+                sq.cached_scalar = None
+        sq.cached = True
+    return _subquery_map_from_plan(plan)
+
+
+def _run_subquery_rows(
+    sq: SubqueryPlan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+    *,
+    outer_env: Optional[dict[str, object]],
+    stop_after: Optional[int],
+) -> list[tuple]:
+    """
+    Execute one subquery plan, optionally binding correlation params
+    and stopping after N matching rows (EXISTS).
+    """
+    plan = sq.plan
+    if outer_env is not None and sq.correlated:
+        plan = _bind_plan_corr(plan, outer_env)
+
+    nested_map = _subquery_map_from_plan(sq.plan)
+    row_corr = (
+        sq.select.table_alias
+        if sq.select.table_alias is not None
+        else sq.select.table
+    )
+
+    if sq.kind == "exists" or stop_after is not None:
+        info = _get_table(tables, sq.select.table)
+        tree = trees[sq.select.table]
+        # EXISTS ignores projection; stop at the first qualifying row.
+        if (
+            plan.access_method in (ROW_COUNT, PK_FIRST, PK_LAST)
+            or _uses_hash_aggregate(plan)
+            or (plan.aggregate is not None and plan.group_by is None)
+        ):
+            result = _execute_planned_select(
+                sq.select,
+                plan,
+                tables,
+                trees,
+                indexes,
+                index_trees,
+                subq_map=nested_map,
+                outer_env=outer_env,
+            )
+            rows = result["rows"]
+            if stop_after is not None:
+                rows = rows[:stop_after]
+            return rows
+
+        runtime = SubqueryRuntime(tables, trees, indexes, index_trees)
+        pairs = _fetch_pairs(
+            plan,
+            info,
+            tree,
+            indexes,
+            index_trees,
+            nested_map,
+            outer_env=outer_env,
+            row_corr=row_corr,
+            stop_after=stop_after if stop_after is not None else 1,
+            subq_runtime=runtime,
+        )
+        return [(1,)] if pairs else []
+
+    result = _execute_planned_select(
+        sq.select,
+        plan,
+        tables,
+        trees,
+        indexes,
+        index_trees,
+        subq_map=nested_map,
+        outer_env=outer_env,
+        subq_runtime=SubqueryRuntime(
+            tables, trees, indexes, index_trees
+        ),
+    )
+    return result["rows"]
+
+
+def _eval_subquery_for_row(
+    sq: SubqueryPlan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+    outer_env: dict[str, object],
+) -> object:
+    """
+    Run a (possibly correlated) subquery for one outer row.
+
+    Returns: bool for exists, scalar value, or list for IN.
+    """
+    if sq.kind == "exists":
+        rows = _run_subquery_rows(
+            sq,
             tables,
             trees,
             indexes,
             index_trees,
-            subq_map=_subquery_map_from_plan(sq.plan),
+            outer_env=outer_env,
+            stop_after=1,
         )
-        rows = result["rows"]
-        if sq.kind == "scalar":
-            if len(rows) > 1:
-                raise SQLSyntaxError(
-                    "Scalar subquery returned more than one row"
-                )
-            sq.cached_scalar = rows[0][0] if rows else None
-            sq.cached_values = None
-        else:
-            sq.cached_values = [row[0] for row in rows]
-            sq.cached_scalar = None
-        sq.cached = True
-    return _subquery_map_from_plan(plan)
+        return len(rows) > 0
+
+    rows = _run_subquery_rows(
+        sq,
+        tables,
+        trees,
+        indexes,
+        index_trees,
+        outer_env=outer_env,
+        stop_after=None,
+    )
+    if sq.kind == "scalar":
+        if len(rows) > 1:
+            raise SQLSyntaxError(
+                "Scalar subquery returned more than one row"
+            )
+        return rows[0][0] if rows else None
+    return [row[0] for row in rows]
 
 
 def _normalize_insert_values(
@@ -654,8 +923,16 @@ def _exec_select(
     subq_map = _materialize_subqueries(
         plan, tables, trees, indexes, index_trees
     )
+    runtime = SubqueryRuntime(tables, trees, indexes, index_trees)
     return _execute_planned_select(
-        stmt, plan, tables, trees, indexes, index_trees, subq_map
+        stmt,
+        plan,
+        tables,
+        trees,
+        indexes,
+        index_trees,
+        subq_map,
+        subq_runtime=runtime,
     )
 
 
@@ -667,23 +944,46 @@ def _execute_planned_select(
     indexes: dict[str, IndexInfo],
     index_trees: dict[str, BPlusTree],
     subq_map: Optional[SubqueryMap] = None,
+    *,
+    outer_env: Optional[dict[str, object]] = None,
+    subq_runtime: Optional[SubqueryRuntime] = None,
 ) -> dict:
     """Run a SELECT using an already-built Plan (and optional subquery cache)."""
     if subq_map is None:
         subq_map = {}
+    if subq_runtime is None:
+        subq_runtime = SubqueryRuntime(
+            tables, trees, indexes, index_trees
+        )
 
     if plan.joins:
         return _exec_join_select(
-            stmt, plan, tables, trees, indexes, index_trees, subq_map
+            stmt,
+            plan,
+            tables,
+            trees,
+            indexes,
+            index_trees,
+            subq_map,
+            subq_runtime=subq_runtime,
         )
 
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
+    row_corr = stmt.table_alias if stmt.table_alias is not None else stmt.table
 
     # GROUP BY / multi-aggregate hash path (same plan object as EXPLAIN).
     if _uses_hash_aggregate(plan):
         pairs = _fetch_pairs(
-            plan, info, tree, indexes, index_trees, subq_map
+            plan,
+            info,
+            tree,
+            indexes,
+            index_trees,
+            subq_map,
+            outer_env=outer_env,
+            row_corr=row_corr,
+            subq_runtime=subq_runtime,
         )
         return _exec_group_select(stmt, plan, info, pairs, subq_map)
 
@@ -703,7 +1003,15 @@ def _execute_planned_select(
         return _aggregate_result(stmt, plan, [(entry[0],)])
 
     pairs = _fetch_pairs(
-        plan, info, tree, indexes, index_trees, subq_map
+        plan,
+        info,
+        tree,
+        indexes,
+        index_trees,
+        subq_map,
+        outer_env=outer_env,
+        row_corr=row_corr,
+        subq_runtime=subq_runtime,
     )
 
     if plan.aggregate is not None and plan.group_by is None:
@@ -827,10 +1135,16 @@ def _exec_join_select(
     indexes: dict[str, IndexInfo],
     index_trees: dict[str, BPlusTree],
     subq_map: Optional[SubqueryMap] = None,
+    *,
+    subq_runtime: Optional[SubqueryRuntime] = None,
 ) -> dict:
     """Run a join plan, then project / group / order / limit."""
     if subq_map is None:
         subq_map = {}
+    if subq_runtime is None:
+        subq_runtime = SubqueryRuntime(
+            tables, trees, indexes, index_trees
+        )
     left_corr = plan.table_alias or plan.table
     left_push = plan.pushed_filters.get(left_corr)
     rows = _scan_table_as_dicts(
@@ -852,7 +1166,12 @@ def _exec_join_select(
         rows = [
             r
             for r in rows
-            if _eval_where_on_map(plan.where_filter, r)
+            if _eval_where_on_map(
+                plan.where_filter,
+                r,
+                subq_map=subq_map,
+                subq_runtime=subq_runtime,
+            )
         ]
 
     # Stable set of all qualified columns in join order.
@@ -1192,13 +1511,27 @@ def _hash_join(
     return out
 
 
-def _eval_where_on_map(expr: Optional[WhereExpr], row: dict) -> bool:
+def _eval_where_on_map(
+    expr: Optional[WhereExpr],
+    row: dict,
+    *,
+    subq_map: Optional[SubqueryMap] = None,
+    subq_runtime: Optional[SubqueryRuntime] = None,
+) -> bool:
     if expr is None:
         return True
     # Adapt map → parallel col_names / tuple for the existing evaluator.
+    # Joined rows already use qualified keys — that map is the outer_env.
     cols = list(row.keys())
     tup = tuple(row[c] for c in cols)
-    return eval_where(expr, cols, tup)
+    return eval_where(
+        expr,
+        cols,
+        tup,
+        subq_map,
+        outer_env=row,
+        subq_runtime=subq_runtime,
+    )
 
 
 def _project_join_rows(
@@ -1930,10 +2263,18 @@ def _exec_delete(
     subq_map = _materialize_subqueries(
         plan, tables, trees, indexes, index_trees
     )
+    runtime = SubqueryRuntime(tables, trees, indexes, index_trees)
 
     # Collect matching rows first, then delete (subquery sees pre-change state).
     pairs = _fetch_pairs(
-        plan, info, tree, indexes, index_trees, subq_map
+        plan,
+        info,
+        tree,
+        indexes,
+        index_trees,
+        subq_map,
+        row_corr=stmt.table,
+        subq_runtime=runtime,
     )
 
     deleted = 0
@@ -1992,9 +2333,17 @@ def _exec_update(
     subq_map = _materialize_subqueries(
         plan, tables, trees, indexes, index_trees
     )
+    runtime = SubqueryRuntime(tables, trees, indexes, index_trees)
     # Collect matching rows first, then update (subquery sees pre-change state).
     pairs = _fetch_pairs(
-        plan, info, tree, indexes, index_trees, subq_map
+        plan,
+        info,
+        tree,
+        indexes,
+        index_trees,
+        subq_map,
+        row_corr=stmt.table,
+        subq_runtime=runtime,
     )
 
     updated = 0
@@ -2133,23 +2482,58 @@ def _tri_not(a: Optional[bool]) -> Optional[bool]:
     return not a
 
 
+def _in_list_tri(
+    val: object, candidates: list, *, negated: bool
+) -> Optional[bool]:
+    if val is None:
+        return None
+    matched = False
+    saw_null = False
+    for candidate in candidates:
+        if candidate is None:
+            saw_null = True
+            continue
+        eq = _sql_compare("=", val, candidate)
+        if eq is True:
+            matched = True
+            break
+    if negated:
+        if matched:
+            return False
+        if saw_null:
+            return None
+        return True
+    if matched:
+        return True
+    if saw_null:
+        return None
+    return False
+
+
 def _eval_where_tri(
     expr: Optional[WhereExpr],
     col_names: list[str],
     row: tuple,
     subq_map: Optional[SubqueryMap] = None,
+    *,
+    outer_env: Optional[dict[str, object]] = None,
+    subq_runtime: Optional[SubqueryRuntime] = None,
 ) -> Optional[bool]:
     if expr is None:
         return True
 
     if isinstance(expr, EqualWhere):
         return _sql_compare(
-            "=", row[col_names.index(expr.column)], expr.value
+            "=",
+            row[col_names.index(expr.column)],
+            _bind_value(expr.value, outer_env or {}),
         )
 
     if isinstance(expr, CompareWhere):
         return _sql_compare(
-            expr.op, row[col_names.index(expr.column)], expr.value
+            expr.op,
+            row[col_names.index(expr.column)],
+            _bind_value(expr.value, outer_env or {}),
         )
 
     if isinstance(expr, ColCompareWhere):
@@ -2167,7 +2551,15 @@ def _eval_where_tri(
         result: Optional[bool] = True
         for c in expr.conditions:
             result = _tri_and(
-                result, _eval_where_tri(c, col_names, row, subq_map)
+                result,
+                _eval_where_tri(
+                    c,
+                    col_names,
+                    row,
+                    subq_map,
+                    outer_env=outer_env,
+                    subq_runtime=subq_runtime,
+                ),
             )
         return result
 
@@ -2184,61 +2576,97 @@ def _eval_where_tri(
 
     if isinstance(expr, InWhere):
         val = row[col_names.index(expr.column)]
-        if val is None:
-            return None
-        for candidate in expr.values:
-            eq = _sql_compare("=", val, candidate)
-            if eq is True:
-                return True
-        # If any candidate was NULL, result is unknown when no match.
-        if any(c is None for c in expr.values):
-            return None
-        return False
+        return _in_list_tri(val, expr.values, negated=False)
 
     if isinstance(expr, CompareSubqueryWhere):
         sq = (subq_map or {}).get(id(expr.subquery))
-        if sq is None or not sq.cached:
+        if sq is None:
             raise SQLSyntaxError(
-                "Internal error: scalar subquery not cached"
+                "Internal error: scalar subquery not planned"
             )
+        if sq.correlated:
+            if subq_runtime is None or outer_env is None:
+                raise SQLSyntaxError(
+                    "Internal error: correlated scalar missing runtime"
+                )
+            scalar = _eval_subquery_for_row(
+                sq,
+                subq_runtime.tables,
+                subq_runtime.trees,
+                subq_runtime.indexes,
+                subq_runtime.index_trees,
+                outer_env,
+            )
+        else:
+            if not sq.cached:
+                raise SQLSyntaxError(
+                    "Internal error: scalar subquery not cached"
+                )
+            scalar = sq.cached_scalar
         return _sql_compare(
             expr.op,
             row[col_names.index(expr.column)],
-            sq.cached_scalar,
+            scalar,
         )
 
     if isinstance(expr, InSubqueryWhere):
         val = row[col_names.index(expr.column)]
         sq = (subq_map or {}).get(id(expr.subquery))
-        if sq is None or not sq.cached or sq.cached_values is None:
+        if sq is None:
             raise SQLSyntaxError(
-                "Internal error: IN subquery not cached"
+                "Internal error: IN subquery not planned"
             )
-        candidates = sq.cached_values
-        if val is None:
-            return None
-        matched = False
-        saw_null = False
-        for candidate in candidates:
-            if candidate is None:
-                saw_null = True
-                continue
-            eq = _sql_compare("=", val, candidate)
-            if eq is True:
-                matched = True
-                break
+        if sq.correlated:
+            if subq_runtime is None or outer_env is None:
+                raise SQLSyntaxError(
+                    "Internal error: correlated IN missing runtime"
+                )
+            candidates = _eval_subquery_for_row(
+                sq,
+                subq_runtime.tables,
+                subq_runtime.trees,
+                subq_runtime.indexes,
+                subq_runtime.index_trees,
+                outer_env,
+            )
+            assert isinstance(candidates, list)
+        else:
+            if not sq.cached or sq.cached_values is None:
+                raise SQLSyntaxError(
+                    "Internal error: IN subquery not cached"
+                )
+            candidates = sq.cached_values
+        return _in_list_tri(val, candidates, negated=expr.negated)
+
+    if isinstance(expr, ExistsWhere):
+        sq = (subq_map or {}).get(id(expr.subquery))
+        if sq is None:
+            raise SQLSyntaxError(
+                "Internal error: EXISTS subquery not planned"
+            )
+        if sq.correlated:
+            if subq_runtime is None or outer_env is None:
+                raise SQLSyntaxError(
+                    "Internal error: correlated EXISTS missing runtime"
+                )
+            found = _eval_subquery_for_row(
+                sq,
+                subq_runtime.tables,
+                subq_runtime.trees,
+                subq_runtime.indexes,
+                subq_runtime.index_trees,
+                outer_env,
+            )
+            assert isinstance(found, bool)
+        else:
+            if not sq.cached or sq.cached_exists is None:
+                raise SQLSyntaxError(
+                    "Internal error: EXISTS subquery not cached"
+                )
+            found = sq.cached_exists
         if expr.negated:
-            # NOT IN: any NULL in the list → never TRUE.
-            if matched:
-                return False
-            if saw_null:
-                return None
-            return True
-        if matched:
-            return True
-        if saw_null:
-            return None
-        return False
+            return not found
+        return found
 
     if isinstance(expr, BetweenWhere):
         val = row[col_names.index(expr.column)]
@@ -2255,19 +2683,54 @@ def _eval_where_tri(
 
     if isinstance(expr, NotWhere):
         return _tri_not(
-            _eval_where_tri(expr.expr, col_names, row, subq_map)
+            _eval_where_tri(
+                expr.expr,
+                col_names,
+                row,
+                subq_map,
+                outer_env=outer_env,
+                subq_runtime=subq_runtime,
+            )
         )
 
     if isinstance(expr, BoolAnd):
         return _tri_and(
-            _eval_where_tri(expr.left, col_names, row, subq_map),
-            _eval_where_tri(expr.right, col_names, row, subq_map),
+            _eval_where_tri(
+                expr.left,
+                col_names,
+                row,
+                subq_map,
+                outer_env=outer_env,
+                subq_runtime=subq_runtime,
+            ),
+            _eval_where_tri(
+                expr.right,
+                col_names,
+                row,
+                subq_map,
+                outer_env=outer_env,
+                subq_runtime=subq_runtime,
+            ),
         )
 
     if isinstance(expr, BoolOr):
         return _tri_or(
-            _eval_where_tri(expr.left, col_names, row, subq_map),
-            _eval_where_tri(expr.right, col_names, row, subq_map),
+            _eval_where_tri(
+                expr.left,
+                col_names,
+                row,
+                subq_map,
+                outer_env=outer_env,
+                subq_runtime=subq_runtime,
+            ),
+            _eval_where_tri(
+                expr.right,
+                col_names,
+                row,
+                subq_map,
+                outer_env=outer_env,
+                subq_runtime=subq_runtime,
+            ),
         )
 
     raise SQLSyntaxError(
@@ -2280,13 +2743,23 @@ def eval_where(
     col_names: list[str],
     row: tuple,
     subq_map: Optional[SubqueryMap] = None,
+    *,
+    outer_env: Optional[dict[str, object]] = None,
+    subq_runtime: Optional[SubqueryRuntime] = None,
 ) -> bool:
     """
     Evaluate a WHERE expression against one decoded row.
 
     Only SQL TRUE keeps the row (unknown / false → not selected).
     """
-    result = _eval_where_tri(expr, col_names, row, subq_map)
+    result = _eval_where_tri(
+        expr,
+        col_names,
+        row,
+        subq_map,
+        outer_env=outer_env,
+        subq_runtime=subq_runtime,
+    )
     return result is True
 
 
@@ -2295,18 +2768,37 @@ def _apply_where_filter(
     pairs: list[tuple[int, bytes]],
     plan: Plan,
     subq_map: Optional[SubqueryMap] = None,
+    *,
+    outer_env: Optional[dict[str, object]] = None,
+    row_corr: Optional[str] = None,
+    stop_after: Optional[int] = None,
+    subq_runtime: Optional[SubqueryRuntime] = None,
 ) -> list[tuple[int, bytes]]:
     if plan.where_filter is not None:
         matched: list[tuple[int, bytes]] = []
         for k, v in pairs:
             row = _decode_full_row(info, k, v)
+            env = outer_env
+            if row_corr is not None:
+                env = _extend_outer_env(
+                    outer_env, row_corr, info.col_names, row
+                )
             if eval_where(
-                plan.where_filter, info.col_names, row, subq_map
+                plan.where_filter,
+                info.col_names,
+                row,
+                subq_map,
+                outer_env=env,
+                subq_runtime=subq_runtime,
             ):
                 matched.append((k, v))
+                if stop_after is not None and len(matched) >= stop_after:
+                    break
         return matched
 
     if not plan.filters and plan.condition is None:
+        if stop_after is not None:
+            return pairs[:stop_after]
         return pairs
 
     matched = []
@@ -2314,11 +2806,14 @@ def _apply_where_filter(
         row = _decode_full_row(info, k, v)
         if isinstance(plan.condition, EqualWhere):
             col_index = info.col_names.index(plan.condition.column)
-            if not _sql_equals(row[col_index], plan.condition.value):
+            bound = _bind_value(plan.condition.value, outer_env or {})
+            if not _sql_equals(row[col_index], bound):
                 continue
         if not _row_matches_filters(info, row, plan.filters):
             continue
         matched.append((k, v))
+        if stop_after is not None and len(matched) >= stop_after:
+            break
     return matched
 
 
@@ -2329,31 +2824,56 @@ def _fetch_pairs(
     indexes: Optional[dict[str, IndexInfo]] = None,
     index_trees: Optional[dict[str, BPlusTree]] = None,
     subq_map: Optional[SubqueryMap] = None,
+    *,
+    outer_env: Optional[dict[str, object]] = None,
+    row_corr: Optional[str] = None,
+    stop_after: Optional[int] = None,
+    subq_runtime: Optional[SubqueryRuntime] = None,
 ) -> list[tuple[int, bytes]]:
     if indexes is None:
         indexes = {}
     if index_trees is None:
         index_trees = {}
 
+    def _finish(pairs: list[tuple[int, bytes]]) -> list[tuple[int, bytes]]:
+        return _apply_where_filter(
+            info,
+            pairs,
+            plan,
+            subq_map,
+            outer_env=outer_env,
+            row_corr=row_corr,
+            stop_after=stop_after,
+            subq_runtime=subq_runtime,
+        )
+
     if plan.access_method == PK_POINT_LOOKUP:
         assert isinstance(plan.condition, EqualWhere)
-        assert isinstance(plan.condition.value, int)
-        raw = tree.search(plan.condition.value)
+        key_val = _bind_value(plan.condition.value, outer_env or {})
+        if key_val is None:
+            return []
+        if not isinstance(key_val, int) or isinstance(key_val, bool):
+            raise SQLSyntaxError(
+                f"Primary key {plan.condition.column!r} comparisons "
+                f"need an INT"
+            )
+        raw = tree.search(key_val)
         if raw is None:
-            pairs: list[tuple[int, bytes]] = []
+            pairs = []
         else:
-            pairs = [(plan.condition.value, raw)]
-        return _apply_where_filter(info, pairs, plan, subq_map)
+            pairs = [(key_val, raw)]
+        return _finish(pairs)
 
     if plan.access_method == PK_RANGE_SCAN:
         assert isinstance(plan.condition, RangeWhere)
         pairs = tree.range_scan(plan.condition.low, plan.condition.high)
-        return _apply_where_filter(info, pairs, plan, subq_map)
+        return _finish(pairs)
 
     if plan.access_method == INDEX_LOOKUP:
         assert isinstance(plan.condition, EqualWhere)
         assert plan.index_name is not None
-        if plan.condition.value is None:
+        bound = _bind_value(plan.condition.value, outer_env or {})
+        if bound is None:
             # NULL equality is unknown — no index hit.
             return []
         if plan.index_name not in index_trees:
@@ -2361,7 +2881,7 @@ def _fetch_pairs(
                 f"Unknown index for INDEX_LOOKUP: {plan.index_name!r}"
             )
         idx_tree = index_trees[plan.index_name]
-        low, high = index_key_range(plan.condition.value)
+        low, high = index_key_range(bound)
         candidates = [
             pk_from_index_key(k) for k, _v in idx_tree.range_scan(low, high)
         ]
@@ -2372,14 +2892,14 @@ def _fetch_pairs(
             if raw is None:
                 continue
             row = _decode_full_row(info, pk, raw)
-            if not _sql_equals(row[col_index], plan.condition.value):
+            if not _sql_equals(row[col_index], bound):
                 continue
             pairs.append((pk, raw))
-        return _apply_where_filter(info, pairs, plan, subq_map)
+        return _finish(pairs)
 
     if plan.access_method == FULL_TABLE_SCAN:
         pairs = tree.range_scan(-(2**63), 2**63 - 1)
-        return _apply_where_filter(info, pairs, plan, subq_map)
+        return _finish(pairs)
 
     raise SQLSyntaxError(f"Unknown access method: {plan.access_method!r}")
 

@@ -41,6 +41,7 @@ from pagedb_core.parser import (
     CompareWhere,
     Delete,
     EqualWhere,
+    ExistsWhere,
     InSubqueryWhere,
     InWhere,
     IsNotNullWhere,
@@ -102,23 +103,41 @@ class JoinPlan:
     pushed_where: Optional[WhereExpr] = None
 
 
+@dataclass(frozen=True)
+class CorrParam:
+    """
+    Placeholder for an outer-row column value.
+
+    Placed in EqualWhere / CompareWhere.value when a subquery predicate
+    is correlated (`inner_col = outer.col`).  The planner treats it like
+    a non-NULL equality for access-path choice; the executor binds the
+    real value once per outer row.
+    """
+
+    corr: str
+    column: str
+
+
 @dataclass
 class SubqueryPlan:
     """
-    One uncorrelated subquery attached to an outer Plan.
+    One subquery attached to an outer Plan.
 
-    kind is "scalar" (must yield ≤1 row) or "in" (value list).
-    The executor evaluates each once and caches the result on this object.
+    kind is "scalar", "in", or "exists".
+    Uncorrelated subqueries are evaluated once and cached; correlated
+    ones run once per outer row with CorrParam values bound in.
     """
 
     index: int  # 1-based, for EXPLAIN
-    kind: str  # "scalar" | "in"
+    kind: str  # "scalar" | "in" | "exists"
     select: Select
     plan: "Plan"
-    # Runtime cache (filled once by the executor for this statement).
+    correlated: bool = False
+    # Runtime cache (filled once by the executor for uncorrelated).
     cached: bool = False
     cached_scalar: object = None
     cached_values: Optional[list] = None
+    cached_exists: Optional[bool] = None
 
 
 # INT bounds used when a PK range is open on one side.
@@ -179,7 +198,7 @@ class Plan:
     join_order: list[str] = field(default_factory=list)
     # Leftmost table scan estimate (EXPLAIN); estimated_rows is final.
     base_estimated_rows: Optional[int] = None
-    # Uncorrelated subqueries in WHERE / HAVING / SELECT list.
+    # Subqueries in WHERE / HAVING / SELECT list.
     subqueries: list[SubqueryPlan] = field(default_factory=list)
 
 
@@ -187,18 +206,24 @@ def plan_statement(
     stmt: Plannable,
     tables: dict,
     indexes: Optional[dict] = None,
+    *,
+    outer_scope: Optional[list[tuple[str, str, object]]] = None,
 ) -> Plan:
     """
     Build a Plan for SELECT, UPDATE, or DELETE.
 
     `tables` maps table name -> TableInfo (from executor.py).
     `indexes` maps index name -> IndexInfo (optional; empty = no indexes).
+    `outer_scope` is set when planning a nested subquery so correlation
+    names from enclosing queries resolve.
 
     Raises UnknownTableError / SQLSyntaxError for bad table or WHERE shapes
     (same checks the executor used to do inline).
     """
     if indexes is None:
         indexes = {}
+    if outer_scope is None:
+        outer_scope = []
 
     if isinstance(stmt, Select):
         plan = _plan_select(stmt, tables, indexes)
@@ -209,12 +234,19 @@ def plan_statement(
             where=stmt.where,
             having=stmt.having,
             select_items=stmt.select_items,
+            stmt=stmt,
+            outer_scope=outer_scope,
         )
 
     if isinstance(stmt, (Update, Delete)):
         plan = _plan_for(stmt.table, stmt.where, tables, indexes)
         return _attach_subqueries(
-            plan, tables, indexes, where=stmt.where
+            plan,
+            tables,
+            indexes,
+            where=stmt.where,
+            stmt=stmt,
+            outer_scope=outer_scope,
         )
 
     raise SQLSyntaxError(
@@ -254,6 +286,8 @@ def _walk_subquery_selects(
         return [("scalar", expr.subquery)]
     if isinstance(expr, InSubqueryWhere):
         return [("in", expr.subquery)]
+    if isinstance(expr, ExistsWhere):
+        return [("exists", expr.subquery)]
     if isinstance(expr, AggCompareSubqueryWhere):
         return [("scalar", expr.subquery)]
     if isinstance(expr, NotWhere):
@@ -270,6 +304,312 @@ def _walk_subquery_selects(
     return []
 
 
+def _stmt_scope(
+    stmt: Plannable, tables: dict
+) -> list[tuple[str, str, object]]:
+    """Correlation scope contributed by this statement's FROM tables."""
+    if isinstance(stmt, Select):
+        return _build_scope(stmt, tables)
+    info = tables.get(stmt.table)
+    if info is None:
+        raise UnknownTableError(f"Unknown table: {stmt.table!r}")
+    return [(stmt.table, stmt.table, info)]
+
+
+def _flip_compare_op(op: str) -> str:
+    return {
+        "=": "=",
+        "!=": "!=",
+        "<>": "<>",
+        "<": ">",
+        "<=": ">=",
+        ">": "<",
+        ">=": "<=",
+    }.get(op, op)
+
+
+def _resolve_subquery_ref(
+    ref: str,
+    inner_corr: str,
+    inner_info,
+    outer_scope: list[tuple[str, str, object]],
+) -> tuple:
+    """
+    Resolve a column ref inside a subquery.
+
+    Unqualified names prefer the inner table; unknown → clear error.
+    Returns ("inner", bare_col) or ("outer", corr, bare_col).
+    """
+    qual, col = _split_col(ref)
+    if qual is None:
+        if col in inner_info.col_names:
+            return ("inner", col)
+        raise SQLSyntaxError(
+            f"Unknown column {col!r} in table {inner_info.name!r}"
+        )
+
+    # Qualified with the inner correlation name (alias, or table when
+    # there is no alias) → always inner.
+    if qual == inner_corr:
+        if col not in inner_info.col_names:
+            raise SQLSyntaxError(
+                f"Unknown column {ref!r} in table {inner_info.name!r}"
+            )
+        return ("inner", col)
+
+    # Outer scope (alias or table name of an enclosing query).
+    # When the inner FROM uses an alias, the bare table name refers to
+    # the outer occurrence (FROM t AS s ... t.id means outer t).
+    for corr, tname, info in outer_scope:
+        if qual == corr or qual == tname:
+            if col not in info.col_names:
+                raise SQLSyntaxError(
+                    f"Unknown column {ref!r}"
+                )
+            return ("outer", corr, col)
+
+    # No alias on the inner table: allow table-name qualification.
+    if qual == inner_info.name:
+        if col not in inner_info.col_names:
+            raise SQLSyntaxError(
+                f"Unknown column {ref!r} in table {inner_info.name!r}"
+            )
+        return ("inner", col)
+
+    raise SQLSyntaxError(
+        f"Unknown table/alias {qual!r} in subquery"
+    )
+
+
+def _rewrite_correlated_where(
+    expr: Optional[WhereExpr],
+    inner_stmt: Select,
+    tables: dict,
+    outer_scope: list[tuple[str, str, object]],
+) -> tuple[Optional[WhereExpr], bool]:
+    """
+    Rewrite subquery WHERE: strip inner qualifiers, turn outer equality
+    comparisons into EqualWhere/CompareWhere with CorrParam values.
+
+    Returns (rewritten_expr, is_correlated).
+    """
+    if expr is None:
+        return None, False
+    if not outer_scope:
+        # Still strip inner qualifiers so bare names validate.
+        pass
+
+    inner_info = tables.get(inner_stmt.table)
+    if inner_info is None:
+        raise UnknownTableError(f"Unknown table: {inner_stmt.table!r}")
+    inner_corr = _corr_name(inner_stmt.table, inner_stmt.table_alias)
+
+    def resolve(ref: str) -> tuple:
+        return _resolve_subquery_ref(
+            ref, inner_corr, inner_info, outer_scope
+        )
+
+    def walk(node: WhereExpr) -> tuple[WhereExpr, bool]:
+        if isinstance(node, EqualWhere):
+            kind = resolve(node.column)
+            if kind[0] == "outer":
+                raise SQLSyntaxError(
+                    f"Correlated column {node.column!r} cannot be "
+                    f"on the left of a literal comparison inside a "
+                    f"subquery; qualify the inner column instead"
+                )
+            return EqualWhere(column=kind[1], value=node.value), False
+
+        if isinstance(node, CompareWhere):
+            kind = resolve(node.column)
+            if kind[0] == "outer":
+                raise SQLSyntaxError(
+                    f"Correlated column {node.column!r} cannot be "
+                    f"on the left of a literal comparison inside a "
+                    f"subquery; qualify the inner column instead"
+                )
+            return CompareWhere(
+                column=kind[1], op=node.op, value=node.value
+            ), False
+
+        if isinstance(node, ColCompareWhere):
+            left = resolve(node.left)
+            right = resolve(node.right)
+            if left[0] == "inner" and right[0] == "inner":
+                return (
+                    ColCompareWhere(
+                        left=left[1], op=node.op, right=right[1]
+                    ),
+                    False,
+                )
+            if left[0] == "inner" and right[0] == "outer":
+                param = CorrParam(corr=right[1], column=right[2])
+                if node.op == "=":
+                    return EqualWhere(column=left[1], value=param), True
+                return (
+                    CompareWhere(
+                        column=left[1], op=node.op, value=param
+                    ),
+                    True,
+                )
+            if left[0] == "outer" and right[0] == "inner":
+                param = CorrParam(corr=left[1], column=left[2])
+                op = _flip_compare_op(node.op)
+                if op == "=":
+                    return EqualWhere(column=right[1], value=param), True
+                return (
+                    CompareWhere(
+                        column=right[1], op=op, value=param
+                    ),
+                    True,
+                )
+            # outer vs outer — bind both at runtime via two CorrParams
+            # compared as constants; encode as CompareWhere on a dummy
+            # by evaluating during bind.  Represent as comparing params
+            # with a synthetic always-true inner check when equal.
+            raise SQLSyntaxError(
+                "Comparing two outer columns inside a subquery is "
+                "not supported"
+            )
+
+        if isinstance(node, RangeWhere):
+            kind = resolve(node.column)
+            if kind[0] != "inner":
+                raise SQLSyntaxError(
+                    f"Range predicate on outer column {node.column!r} "
+                    f"is not supported"
+                )
+            return RangeWhere(
+                column=kind[1], low=node.low, high=node.high
+            ), False
+
+        if isinstance(node, AndWhere):
+            parts = []
+            corr = False
+            for c in node.conditions:
+                p, cflag = walk(c)
+                parts.append(p)
+                corr = corr or cflag
+            # Keep as BoolAnd chain if any non-Equal; else AndWhere.
+            equals = []
+            all_eq = True
+            for p in parts:
+                if isinstance(p, EqualWhere):
+                    equals.append(p)
+                else:
+                    all_eq = False
+                    break
+            if all_eq and equals:
+                if len(equals) == 1:
+                    return equals[0], corr
+                return AndWhere(conditions=equals), corr
+            combined: WhereExpr = parts[0]
+            for p in parts[1:]:
+                combined = BoolAnd(left=combined, right=p)
+            return combined, corr
+
+        if isinstance(node, LikeWhere):
+            kind = resolve(node.column)
+            if kind[0] != "inner":
+                raise SQLSyntaxError(
+                    f"LIKE on outer column {node.column!r} is not "
+                    f"supported"
+                )
+            return LikeWhere(column=kind[1], pattern=node.pattern), False
+
+        if isinstance(node, InWhere):
+            kind = resolve(node.column)
+            if kind[0] != "inner":
+                raise SQLSyntaxError(
+                    f"IN on outer column {node.column!r} is not supported"
+                )
+            return InWhere(
+                column=kind[1], values=list(node.values)
+            ), False
+
+        if isinstance(node, BetweenWhere):
+            kind = resolve(node.column)
+            if kind[0] != "inner":
+                raise SQLSyntaxError(
+                    f"BETWEEN on outer column {node.column!r} is not "
+                    f"supported"
+                )
+            return BetweenWhere(
+                column=kind[1], low=node.low, high=node.high
+            ), False
+
+        if isinstance(node, IsNullWhere):
+            kind = resolve(node.column)
+            if kind[0] != "inner":
+                raise SQLSyntaxError(
+                    f"IS NULL on outer column {node.column!r} is not "
+                    f"supported"
+                )
+            return IsNullWhere(column=kind[1]), False
+
+        if isinstance(node, IsNotNullWhere):
+            kind = resolve(node.column)
+            if kind[0] != "inner":
+                raise SQLSyntaxError(
+                    f"IS NOT NULL on outer column {node.column!r} is "
+                    f"not supported"
+                )
+            return IsNotNullWhere(column=kind[1]), False
+
+        if isinstance(node, NotWhere):
+            inner, corr = walk(node.expr)
+            return NotWhere(expr=inner), corr
+
+        if isinstance(node, BoolAnd):
+            left, c1 = walk(node.left)
+            right, c2 = walk(node.right)
+            return BoolAnd(left=left, right=right), c1 or c2
+
+        if isinstance(node, BoolOr):
+            left, c1 = walk(node.left)
+            right, c2 = walk(node.right)
+            return BoolOr(left=left, right=right), c1 or c2
+
+        # Nested subqueries / EXISTS / IN-subquery: leave as-is; column
+        # on the outer side of InSubqueryWhere still needs resolving.
+        if isinstance(node, CompareSubqueryWhere):
+            kind = resolve(node.column)
+            if kind[0] != "inner":
+                raise SQLSyntaxError(
+                    f"Unsupported correlated form on {node.column!r}"
+                )
+            return (
+                CompareSubqueryWhere(
+                    column=kind[1],
+                    op=node.op,
+                    subquery=node.subquery,
+                ),
+                False,
+            )
+
+        if isinstance(node, InSubqueryWhere):
+            kind = resolve(node.column)
+            if kind[0] != "inner":
+                raise SQLSyntaxError(
+                    f"Unsupported correlated form on {node.column!r}"
+                )
+            return (
+                InSubqueryWhere(
+                    column=kind[1],
+                    subquery=node.subquery,
+                    negated=node.negated,
+                ),
+                False,
+            )
+
+        if isinstance(node, ExistsWhere):
+            return node, False
+
+        return node, False
+
+    return walk(expr)
+
+
 def _attach_subqueries(
     plan: Plan,
     tables: dict,
@@ -278,11 +618,16 @@ def _attach_subqueries(
     where: Optional[WhereExpr] = None,
     having: Optional[WhereExpr] = None,
     select_items: Optional[list[SelectItem]] = None,
+    stmt: Optional[Plannable] = None,
+    outer_scope: Optional[list[tuple[str, str, object]]] = None,
 ) -> Plan:
     """
-    Plan every uncorrelated subquery referenced by this statement and
-    hang SubqueryPlan entries on `plan` (same object EXPLAIN uses).
+    Plan every subquery referenced by this statement and hang
+    SubqueryPlan entries on `plan` (same object EXPLAIN uses).
     """
+    if outer_scope is None:
+        outer_scope = []
+
     found: list[tuple[str, Select]] = []
     found.extend(_walk_subquery_selects(where))
     found.extend(_walk_subquery_selects(having))
@@ -301,15 +646,162 @@ def _attach_subqueries(
         seen.add(sid)
         unique.append((kind, sel))
 
+    parent_scope: list[tuple[str, str, object]] = list(outer_scope)
+    if stmt is not None:
+        parent_scope = list(outer_scope) + _stmt_scope(stmt, tables)
+
     subplans: list[SubqueryPlan] = []
     for i, (kind, sel) in enumerate(unique, start=1):
-        _require_one_column_subquery(sel, tables)
-        inner = plan_statement(sel, tables, indexes)
+        if kind != "exists":
+            _require_one_column_subquery(sel, tables)
+
+        correlated = False
+        if sel.where is not None and parent_scope:
+            sel.where, correlated = _rewrite_correlated_where(
+                sel.where, sel, tables, parent_scope
+            )
+        elif sel.where is not None:
+            # No outer scope (top-level uncorrelated): still normalize
+            # qualified inner refs to bare names when possible.
+            sel.where, correlated = _rewrite_correlated_where(
+                sel.where, sel, tables, []
+            )
+
+        inner = plan_statement(
+            sel, tables, indexes, outer_scope=parent_scope
+        )
+        # Nested correlated children also imply this plan runs in a
+        # correlated context only if *this* select references outer —
+        # nested ones are planned on inner.plan.subqueries.
         subplans.append(
-            SubqueryPlan(index=i, kind=kind, select=sel, plan=inner)
+            SubqueryPlan(
+                index=i,
+                kind=kind,
+                select=sel,
+                plan=inner,
+                correlated=correlated,
+            )
         )
     plan.subqueries = subplans
     return plan
+
+
+def _strip_single_table_ref(
+    ref: str, info, *, corr: str, table: str, context: str
+) -> str:
+    """Allow corr.col / table.col → bare col on a single-table query."""
+    qual, col = _split_col(ref)
+    if qual is None:
+        if col not in info.col_names:
+            raise SQLSyntaxError(
+                f"Unknown column {col!r} in table {info.name!r}"
+            )
+        return col
+    if qual != corr and qual != table:
+        raise SQLSyntaxError(
+            f"Unknown table/alias {qual!r} in {context}"
+        )
+    if col not in info.col_names:
+        raise SQLSyntaxError(
+            f"Unknown column {ref!r} in table {info.name!r}"
+        )
+    return col
+
+
+def _strip_single_table_where(
+    expr: Optional[WhereExpr],
+    info,
+    *,
+    corr: str,
+    table: str,
+) -> Optional[WhereExpr]:
+    """Strip table/alias prefixes in a single-table WHERE (keep subqueries)."""
+    if expr is None:
+        return None
+
+    def strip_ref(ref: str) -> str:
+        return _strip_single_table_ref(
+            ref, info, corr=corr, table=table, context="WHERE"
+        )
+
+    if isinstance(expr, EqualWhere):
+        return EqualWhere(column=strip_ref(expr.column), value=expr.value)
+    if isinstance(expr, CompareWhere):
+        return CompareWhere(
+            column=strip_ref(expr.column), op=expr.op, value=expr.value
+        )
+    if isinstance(expr, ColCompareWhere):
+        return ColCompareWhere(
+            left=strip_ref(expr.left),
+            op=expr.op,
+            right=strip_ref(expr.right),
+        )
+    if isinstance(expr, RangeWhere):
+        return RangeWhere(
+            column=strip_ref(expr.column), low=expr.low, high=expr.high
+        )
+    if isinstance(expr, AndWhere):
+        return AndWhere(
+            conditions=[
+                EqualWhere(column=strip_ref(c.column), value=c.value)
+                for c in expr.conditions
+            ]
+        )
+    if isinstance(expr, LikeWhere):
+        return LikeWhere(
+            column=strip_ref(expr.column), pattern=expr.pattern
+        )
+    if isinstance(expr, InWhere):
+        return InWhere(
+            column=strip_ref(expr.column), values=list(expr.values)
+        )
+    if isinstance(expr, CompareSubqueryWhere):
+        return CompareSubqueryWhere(
+            column=strip_ref(expr.column),
+            op=expr.op,
+            subquery=expr.subquery,
+        )
+    if isinstance(expr, InSubqueryWhere):
+        return InSubqueryWhere(
+            column=strip_ref(expr.column),
+            subquery=expr.subquery,
+            negated=expr.negated,
+        )
+    if isinstance(expr, ExistsWhere):
+        return expr
+    if isinstance(expr, BetweenWhere):
+        return BetweenWhere(
+            column=strip_ref(expr.column), low=expr.low, high=expr.high
+        )
+    if isinstance(expr, IsNullWhere):
+        return IsNullWhere(column=strip_ref(expr.column))
+    if isinstance(expr, IsNotNullWhere):
+        return IsNotNullWhere(column=strip_ref(expr.column))
+    if isinstance(expr, NotWhere):
+        return NotWhere(
+            expr=_strip_single_table_where(
+                expr.expr, info, corr=corr, table=table
+            )
+        )
+    if isinstance(expr, BoolAnd):
+        return BoolAnd(
+            left=_strip_single_table_where(
+                expr.left, info, corr=corr, table=table
+            ),
+            right=_strip_single_table_where(
+                expr.right, info, corr=corr, table=table
+            ),
+        )
+    if isinstance(expr, BoolOr):
+        return BoolOr(
+            left=_strip_single_table_where(
+                expr.left, info, corr=corr, table=table
+            ),
+            right=_strip_single_table_where(
+                expr.right, info, corr=corr, table=table
+            ),
+        )
+    return expr
 
 
 def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
@@ -319,6 +811,77 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
     info = tables.get(stmt.table)
     if info is None:
         raise UnknownTableError(f"Unknown table: {stmt.table!r}")
+
+    # Allow users u ... WHERE u.id = ... by stripping the alias/table prefix.
+    corr = _corr_name(stmt.table, stmt.table_alias)
+    if stmt.where is not None:
+        stmt.where = _strip_single_table_where(
+            stmt.where, info, corr=corr, table=stmt.table
+        )
+    if stmt.select_list is not None:
+        stmt.select_list = [
+            (
+                _strip_single_table_ref(
+                    col, info, corr=corr, table=stmt.table, context="SELECT"
+                ),
+                alias,
+            )
+            for col, alias in stmt.select_list
+        ]
+    if stmt.select_items is not None:
+        new_items: list[SelectItem] = []
+        for it in stmt.select_items:
+            if it.column is not None:
+                new_items.append(
+                    SelectItem(
+                        column=_strip_single_table_ref(
+                            it.column,
+                            info,
+                            corr=corr,
+                            table=stmt.table,
+                            context="SELECT",
+                        ),
+                        aggregate=None,
+                        alias=it.alias,
+                        subquery=it.subquery,
+                    )
+                )
+            elif it.aggregate is not None and it.aggregate.column is not None:
+                agg = it.aggregate
+                new_items.append(
+                    SelectItem(
+                        column=None,
+                        aggregate=Aggregate(
+                            func=agg.func,
+                            column=_strip_single_table_ref(
+                                agg.column,
+                                info,
+                                corr=corr,
+                                table=stmt.table,
+                                context="SELECT",
+                            ),
+                            distinct=agg.distinct,
+                        ),
+                        alias=it.alias,
+                        subquery=it.subquery,
+                    )
+                )
+            else:
+                new_items.append(it)
+        stmt.select_items = new_items
+    if stmt.aggregate is not None and stmt.aggregate.column is not None:
+        agg = stmt.aggregate
+        stmt.aggregate = Aggregate(
+            func=agg.func,
+            column=_strip_single_table_ref(
+                agg.column,
+                info,
+                corr=corr,
+                table=stmt.table,
+                context="SELECT",
+            ),
+            distinct=agg.distinct,
+        )
 
     _validate_select_projection(stmt, info)
     _validate_group_by(stmt, info)
@@ -560,6 +1123,10 @@ def _rewrite_where_cols(
             subquery=expr.subquery,
             negated=expr.negated,
         )
+    if isinstance(expr, ExistsWhere):
+        return ExistsWhere(
+            subquery=expr.subquery, negated=expr.negated
+        )
     if isinstance(expr, BetweenWhere):
         return BetweenWhere(
             column=_rewrite_col_ref(expr.column, scope, context=context),
@@ -700,6 +1267,10 @@ def _unqualify_where_for_table(
             column=strip(expr.column),
             subquery=expr.subquery,
             negated=expr.negated,
+        )
+    if isinstance(expr, ExistsWhere):
+        return ExistsWhere(
+            subquery=expr.subquery, negated=expr.negated
         )
     if isinstance(expr, BetweenWhere):
         return BetweenWhere(
@@ -1429,7 +2000,11 @@ def _plan_for(
     for part in conjuncts:
         eq = _equal_on(part, info.pk_name)
         if eq is not None and eq.value is not None:
-            if not isinstance(eq.value, int) or isinstance(eq.value, bool):
+            if isinstance(eq.value, CorrParam):
+                pass  # bound at execution; treat as point lookup
+            elif not isinstance(eq.value, int) or isinstance(
+                eq.value, bool
+            ):
                 raise SQLSyntaxError(
                     f"Primary key {info.pk_name!r} comparisons need an INT"
                 )
@@ -1577,6 +2152,8 @@ def _where_columns(expr: WhereExpr) -> list[str]:
         (InWhere, BetweenWhere, RangeWhere, CompareSubqueryWhere, InSubqueryWhere),
     ):
         return [expr.column]
+    if isinstance(expr, ExistsWhere):
+        return []
     if isinstance(expr, AndWhere):
         cols: list[str] = []
         for c in expr.conditions:
@@ -1676,7 +2253,12 @@ def _extract_pk_range(
             continue
 
         if isinstance(part, CompareWhere) and part.column == pk_name:
-            if not isinstance(part.value, int):
+            # != / <> and correlated placeholders are not constant range bounds.
+            if part.op in ("!=", "<>") or isinstance(part.value, CorrParam):
+                continue
+            if not isinstance(part.value, int) or isinstance(
+                part.value, bool
+            ):
                 raise SQLSyntaxError(
                     f"Primary key {pk_name!r} comparisons need an INT"
                 )
@@ -1690,7 +2272,6 @@ def _extract_pk_range(
             elif part.op == "<":
                 high = min(high, v - 1)
             else:
-                # != / <> are not range bounds.
                 continue
             saw = True
             continue
@@ -1746,7 +2327,9 @@ def _plan_equalities(
     # 1) Primary-key equality wins over any index (NULL → unknown, skip).
     for i, cond in enumerate(conditions):
         if cond.column == info.pk_name and cond.value is not None:
-            if not isinstance(cond.value, int) or isinstance(
+            if isinstance(cond.value, CorrParam):
+                pass
+            elif not isinstance(cond.value, int) or isinstance(
                 cond.value, bool
             ):
                 raise SQLSyntaxError(
@@ -1938,7 +2521,7 @@ def format_plan_lines(plan: Plan) -> list[str]:
 
 
 def _format_subquery_lines(plan: Plan) -> list[str]:
-    """EXPLAIN lines for each uncorrelated subquery on this plan."""
+    """EXPLAIN lines for each subquery on this plan."""
     lines: list[str] = []
     for sq in plan.subqueries:
         inner_access = sq.plan.access_method
@@ -1952,8 +2535,13 @@ def _format_subquery_lines(plan: Plan) -> list[str]:
             )
         else:
             access_detail = f"{inner_access} on {sq.plan.table}"
+        mode = (
+            "correlated, per outer row"
+            if sq.correlated
+            else "uncorrelated, cached"
+        )
         lines.append(
-            f"Subquery {sq.index}: uncorrelated, cached "
+            f"Subquery {sq.index}: {mode} "
             f"[{sq.kind}] {access_detail}"
         )
         # Nested subqueries inside this one.
@@ -2066,6 +2654,8 @@ def _format_join_plan_lines(plan: Plan) -> list[str]:
 
     if plan.limit is not None:
         lines.append(f"Limit: {plan.limit}")
+
+    lines.extend(_format_subquery_lines(plan))
 
     lines.append(f"Estimated rows: ~{plan.estimated_rows}")
     if plan.estimated_groups is not None:

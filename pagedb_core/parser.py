@@ -26,11 +26,12 @@ Supported shapes (keywords already uppercased by the tokenizer):
 
 WHERE expressions support = != <> < <= > >=, IS NULL / IS NOT NULL,
 AND, OR, NOT, parentheses, IN (list), IN / NOT IN (SELECT ...),
-BETWEEN a AND b, LIKE with % / _ on TEXT, and uncorrelated scalar
-subqueries (col <op> (SELECT ...)).  Scalar subqueries also work in
-the SELECT list and HAVING.  Precedence: NOT, then AND, then OR.
-Simple legacy shapes still canonicalize to EqualWhere / RangeWhere /
-AndWhere so older planner tests keep working.
+EXISTS / NOT EXISTS (SELECT ...), BETWEEN a AND b, LIKE with % / _
+on TEXT, and scalar subqueries (col <op> (SELECT ...)), including
+correlated forms that reference outer columns.  Scalar subqueries
+also work in the SELECT list and HAVING.  Precedence: NOT, then AND,
+then OR.  Simple legacy shapes still canonicalize to EqualWhere /
+RangeWhere / AndWhere so older planner tests keep working.
 """
 
 from dataclasses import dataclass, field
@@ -181,6 +182,14 @@ class InSubqueryWhere:
 
 
 @dataclass
+class ExistsWhere:
+    """EXISTS (SELECT ...) / NOT EXISTS (SELECT ...)."""
+
+    subquery: "Select"
+    negated: bool = False
+
+
+@dataclass
 class BetweenWhere:
     column: str
     low: LiteralValue
@@ -287,6 +296,7 @@ WhereExpr = Union[
     InWhere,
     CompareSubqueryWhere,
     InSubqueryWhere,
+    ExistsWhere,
     BetweenWhere,
     IsNullWhere,
     IsNotNullWhere,
@@ -1280,6 +1290,11 @@ def _parse_not_expr(cur: _Cursor) -> WhereExpr:
     return _parse_predicate(cur)
 
 
+def _parse_exists(cur: _Cursor, *, negated: bool = False) -> ExistsWhere:
+    cur.expect_keyword("EXISTS")
+    return ExistsWhere(subquery=_parse_subquery(cur), negated=negated)
+
+
 def _parse_predicate(cur: _Cursor) -> WhereExpr:
     nxt = cur.peek()
     if nxt is not None and nxt.kind == "LPAREN":
@@ -1292,6 +1307,9 @@ def _parse_predicate(cur: _Cursor) -> WhereExpr:
         expr = _parse_or_expr(cur)
         cur.expect("RPAREN")
         return expr
+
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "EXISTS":
+        return _parse_exists(cur)
 
     col = _parse_column_ref(cur)
 
@@ -1530,6 +1548,9 @@ def format_where_expr(expr: Optional[WhereExpr]) -> str:
             f"{expr.column} {kw} "
             f"(SELECT ... FROM {expr.subquery.table})"
         )
+    if isinstance(expr, ExistsWhere):
+        kw = "NOT EXISTS" if expr.negated else "EXISTS"
+        return f"{kw} (SELECT ... FROM {expr.subquery.table})"
     if isinstance(expr, BetweenWhere):
         return (
             f"{expr.column} BETWEEN {_format_lit(expr.low)} "

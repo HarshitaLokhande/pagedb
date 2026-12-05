@@ -73,6 +73,7 @@ KEYWORDS = {
     "JOIN",
     "INNER",
     "LEFT",
+    "EXISTS",
 }
 
 

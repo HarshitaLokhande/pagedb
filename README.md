@@ -41,12 +41,17 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
   `AND` / `OR` / `NOT`, parentheses, `IN` / `NOT IN` (literal list or
   subquery), `BETWEEN`, `LIKE` (`%` / `_` on TEXT); INT↔REAL promotion
   in comparisons; same WHERE for `SELECT` / `UPDATE` / `DELETE`
-- **Uncorrelated subqueries** — scalar `(SELECT …)` in WHERE, the
-  SELECT list, and HAVING (one column; >1 row → error; 0 rows → NULL);
-  `IN` / `NOT IN (SELECT …)` with SQL NULL semantics; each subquery
-  runs once and is cached for the statement; works in SELECT / UPDATE /
-  DELETE (match rows first, then modify); `EXPLAIN` lists each as
-  `uncorrelated, cached` with its access method (same plan object)
+- **Subqueries** — scalar `(SELECT …)` in WHERE, the SELECT list, and
+  HAVING (one column; >1 row → error; 0 rows → NULL); `IN` / `NOT IN
+  (SELECT …)` with SQL NULL semantics; `EXISTS` / `NOT EXISTS`
+  (true if any row; stop at first; NULLs do not matter). Uncorrelated
+  subqueries run once and are cached; correlated ones (inner WHERE may
+  reference outer `table.col` / alias) run per outer row. Equality on
+  an inner PK or secondary index uses `PK_POINT_LOOKUP` /
+  `INDEX_LOOKUP`. Works in SELECT / UPDATE / DELETE (match rows first,
+  then modify). `EXPLAIN` marks each subquery `uncorrelated, cached`
+  or `correlated, per outer row` with its access method (same plan
+  object)
 - **Secondary indexes** — hash+PK packed keys in a separate B+ tree per
   indexed column; equality `INDEX_LOOKUP` with collision re-check
 - **WAL** — log pages before writing the main file; redo on open; one
@@ -102,8 +107,8 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 |-------|------|
 | **CLI** | Interactive SQL shell |
 | **Web UI** | Single-page Flask UI: run SQL, show results / EXPLAIN, draw the B+ tree as SVG, theme picker |
-| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `DROP TABLE` / `ALTER TABLE ADD COLUMN` / `CREATE INDEX` / `DROP INDEX` / `INSERT` (column list / defaults / multi-row) / `SELECT` (columns / aliases / `DISTINCT` / `ORDER BY` / `LIMIT` / `GROUP BY` / `HAVING` / aggregates / `JOIN` / uncorrelated subqueries) / `DELETE` / `UPDATE` / full `WHERE` (incl. NULL, `IN`/`NOT IN` subqueries) / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
-| **Planner** | Rule-based access path (PK / index when a top-level AND allows it); join algorithms (`INDEX_NESTED_LOOP` / `HASH_JOIN` / `NESTED_LOOP`); plans uncorrelated subqueries once each (`uncorrelated, cached` in `EXPLAIN`); `EXPLAIN` shows join order, GROUP (hash aggregate), SORT / no sort, Distinct, Having, estimated rows and groups; same plan object drives the executor |
+| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `DROP TABLE` / `ALTER TABLE ADD COLUMN` / `CREATE INDEX` / `DROP INDEX` / `INSERT` (column list / defaults / multi-row) / `SELECT` (columns / aliases / `DISTINCT` / `ORDER BY` / `LIMIT` / `GROUP BY` / `HAVING` / aggregates / `JOIN` / subqueries) / `DELETE` / `UPDATE` / full `WHERE` (incl. NULL, `IN`/`NOT IN`/`EXISTS`, correlated) / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Planner** | Rule-based access path (PK / index when a top-level AND allows it); join algorithms (`INDEX_NESTED_LOOP` / `HASH_JOIN` / `NESTED_LOOP`); plans subqueries (`uncorrelated, cached` or `correlated, per outer row` in `EXPLAIN`, with PK/index lookup when a correlated equality allows it); `EXPLAIN` shows join order, GROUP (hash aggregate), SORT / no sort, Distinct, Having, estimated rows and groups; same plan object drives the executor |
 | **Secondary indexes** | Hash+PK packed keys in a separate B+ tree per indexed column; equality `INDEX_LOOKUP` with collision re-check (PK must fit in 31 bits) |
 | **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge |
 | **Pager** | Fixed-size pages, cache, allocate; shared free-list reuse; defers main-file writes inside a transaction |
@@ -321,12 +326,14 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
 - **Limited JOINs / subqueries** — `INNER` / `LEFT` joins with `ON`
   (up to 3 joins, left-deep) are supported; no right/full/cross joins.
-  Uncorrelated scalar and `IN` / `NOT IN` subqueries are supported;
-  correlated subqueries, subquery JOINs, and `EXISTS` are not. No
-  window functions, `CUBE`/`ROLLUP`, or multi-column `ORDER BY`. Join
-  algorithm choice is rule-based (index nested loop when the inner
-  join key is PK or indexed; hash join for equality without an index;
-  nested loop otherwise), not a full cost model.
+  Scalar, `IN` / `NOT IN`, and `EXISTS` / `NOT EXISTS` subqueries are
+  supported (uncorrelated and correlated; nesting up to a couple of
+  levels). JOINs inside subqueries, subquery on the left of a
+  comparison, and comparing two outer columns inside a subquery are
+  not. No window functions, `CUBE`/`ROLLUP`, or multi-column
+  `ORDER BY`. Join algorithm choice is rule-based (index nested loop
+  when the inner join key is PK or indexed; hash join for equality
+  without an index; nested loop otherwise), not a full cost model.
 - **Rule-based planner only** — no cost model. Top-level `AND` can still
   pick `PK_POINT_LOOKUP` / `PK_RANGE_SCAN` / `INDEX_LOOKUP`; `OR` / `NOT`
   at the top force a full scan with the whole predicate as a filter. The
