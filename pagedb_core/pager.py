@@ -88,9 +88,21 @@ class Pager:
         if os.path.exists(path):
             # --- reopen an existing file ---
             self._file = open(path, "r+b")  # read + write, binary
-            self._load_header()
-            # Redo any committed pages that may not have reached the main file.
-            self._recover()
+            # If the main file was never fsync'd (or lost every write since
+            # the last fsync), it can be shorter than a header even though
+            # the WAL holds a committed page-0 image.  In that case run
+            # recovery *before* reading the header so redo can rebuild it.
+            self._file.seek(0, os.SEEK_END)
+            main_size = self._file.tell()
+            self._file.seek(0)
+            if main_size < HEADER_SIZE:
+                self._page_count = 1  # provisional; page-0 redo fixes this
+                self._recover()
+                self._load_header()
+            else:
+                self._load_header()
+                # Redo any committed pages that may not have reached the main file.
+                self._recover()
         else:
             # --- create a brand-new file ---
             self._file = open(path, "w+b")  # create, then read + write
