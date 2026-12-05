@@ -6,17 +6,25 @@
   <title>pagedb</title>
   <style>
     :root {
-      --bg: #f3efe6;
-      --ink: #1c1a16;
-      --muted: #5c564c;
-      --line: #c9c0b0;
-      --panel: #fffdf8;
-      --accent: #2f5d50;
-      --accent-soft: #d7e6e0;
-      --warn: #8a3b12;
-      --leaf: #e8f0ec;
-      --internal: #f7f1e4;
-      --node-stroke: #3d3a34;
+      --bg-start: #ebe4f7;
+      --bg-end: #dce9f8;
+      --ink: #1a1d2e;
+      --muted: #5a6178;
+      --line: #d5d9e6;
+      --panel: #ffffff;
+      --shadow: 0 4px 18px rgba(40, 48, 80, 0.08);
+      --accent: #4f46e5;
+      --accent-hover: #4338ca;
+      --accent-soft: #e8e7fc;
+      --error: #b42318;
+      --success: #067647;
+      --leaf: #d8f3ea;
+      --leaf-stroke: #5b9e8a;
+      --internal: #fdecc8;
+      --internal-stroke: #c4923a;
+      --connector: #94a3b8;
+      --node-ink: #1a1d2e;
+      --mono: Consolas, "Courier New", monospace;
     }
 
     * { box-sizing: border-box; }
@@ -29,15 +37,20 @@
       margin: 0;
       font-family: "Segoe UI", "Helvetica Neue", sans-serif;
       color: var(--ink);
-      background:
-        radial-gradient(ellipse at top left, #ebe4d4 0%, transparent 55%),
-        linear-gradient(165deg, #f7f3ea 0%, #e7e0d2 100%);
+      background: linear-gradient(165deg, var(--bg-start) 0%, var(--bg-end) 100%);
       min-height: 100vh;
       overflow-x: hidden;
     }
 
+    .page {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 0 16px 2rem;
+    }
+
     header {
-      padding: 1.25rem 1rem 0.5rem;
+      padding: 1.5rem 0 0.75rem;
+      text-align: center;
     }
 
     header h1 {
@@ -45,6 +58,7 @@
       font-size: clamp(1.35rem, 4vw, 1.75rem);
       letter-spacing: 0.04em;
       font-weight: 700;
+      color: var(--accent);
     }
 
     header p {
@@ -57,14 +71,15 @@
       display: grid;
       grid-template-columns: 1fr;
       gap: 1rem;
-      padding: 0.75rem 1rem 2rem;
+      padding: 0.5rem 0 0;
       width: 100%;
-      max-width: 1100px;
     }
 
     section {
       background: var(--panel);
       border: 1px solid var(--line);
+      border-radius: 12px;
+      box-shadow: var(--shadow);
       padding: 1rem;
       min-width: 0;
     }
@@ -74,7 +89,7 @@
       font-size: 0.85rem;
       text-transform: uppercase;
       letter-spacing: 0.08em;
-      color: var(--muted);
+      color: var(--accent);
       font-weight: 600;
     }
 
@@ -82,11 +97,12 @@
       width: 100%;
       min-height: 7rem;
       resize: vertical;
-      font-family: Consolas, "Courier New", monospace;
+      font-family: var(--mono);
       font-size: 0.95rem;
       padding: 0.75rem;
       border: 1px solid var(--line);
-      background: #fff;
+      border-radius: 8px;
+      background: #fafbff;
       color: var(--ink);
     }
 
@@ -102,14 +118,15 @@
       background: var(--accent);
       color: #fff;
       border: none;
+      border-radius: 8px;
       padding: 0.55rem 1.1rem;
       font-size: 0.95rem;
       cursor: pointer;
       min-height: 40px;
     }
 
-    button:hover { filter: brightness(1.08); }
-    button:active { filter: brightness(0.95); }
+    button:hover { background: var(--accent-hover); }
+    button:active { background: var(--accent-hover); filter: brightness(0.95); }
 
     .hint {
       color: var(--muted);
@@ -118,15 +135,15 @@
 
     #messages {
       white-space: pre-wrap;
-      font-family: Consolas, "Courier New", monospace;
+      font-family: var(--mono);
       font-size: 0.9rem;
       min-height: 2.5rem;
-      color: var(--ink);
+      color: var(--success);
       overflow-wrap: anywhere;
       word-break: break-word;
     }
 
-    #messages.error { color: var(--warn); }
+    #messages.error { color: var(--error); }
 
     #results-wrap {
       overflow-x: auto;
@@ -138,6 +155,7 @@
       border-collapse: collapse;
       width: max-content;
       min-width: 100%;
+      font-family: var(--mono);
       font-size: 0.92rem;
     }
 
@@ -152,6 +170,7 @@
     table.results th {
       background: var(--accent-soft);
       font-weight: 600;
+      color: var(--ink);
     }
 
     .tree-controls {
@@ -170,13 +189,14 @@
       font-size: 0.95rem;
       padding: 0.35rem 0.5rem;
       border: 1px solid var(--line);
+      border-radius: 8px;
       background: #fff;
       min-height: 40px;
       max-width: 100%;
     }
 
     #tree-note {
-      color: var(--warn);
+      color: var(--error);
       font-size: 0.9rem;
       margin-bottom: 0.5rem;
       min-height: 1.2em;
@@ -189,20 +209,21 @@
       -webkit-overflow-scrolling: touch;
       max-width: 100%;
       border: 1px dashed var(--line);
+      border-radius: 8px;
       background:
         repeating-linear-gradient(
           0deg,
           transparent,
           transparent 19px,
-          rgba(0, 0, 0, 0.03) 20px
+          rgba(79, 70, 229, 0.04) 20px
         ),
         repeating-linear-gradient(
           90deg,
           transparent,
           transparent 19px,
-          rgba(0, 0, 0, 0.03) 20px
+          rgba(79, 70, 229, 0.04) 20px
         ),
-        #faf7f0;
+        #f5f7fc;
       min-height: 220px;
     }
 
@@ -225,13 +246,21 @@
     #tree-svg .edge,
     #tree-svg .leaf-link {
       fill: none;
-      stroke: var(--node-stroke);
       stroke-width: 1.25;
     }
 
+    #tree-svg .edge {
+      stroke: var(--connector);
+    }
+
     #tree-svg .leaf-link {
+      stroke: var(--accent);
       stroke-dasharray: 4 3;
       marker-end: url(#arrowhead);
+    }
+
+    #tree-svg #arrowhead polygon {
+      fill: var(--accent);
     }
 
     .tree-node {
@@ -242,15 +271,22 @@
       max-width: none;
       padding: 8px 14px;
       white-space: nowrap;
-      font-family: Consolas, "Courier New", monospace;
-      border: 1.25px solid var(--node-stroke);
-      border-radius: 3px;
+      font-family: var(--mono);
+      border-radius: 8px;
       line-height: 1.25;
       box-sizing: border-box;
+      color: var(--node-ink);
     }
 
-    .tree-node.leaf { background: var(--leaf); }
-    .tree-node.internal { background: var(--internal); }
+    .tree-node.leaf {
+      background: var(--leaf);
+      border: 1.25px solid var(--leaf-stroke);
+    }
+
+    .tree-node.internal {
+      background: var(--internal);
+      border: 1.25px solid var(--internal-stroke);
+    }
 
     .tree-node .page-label {
       font-size: 10px;
@@ -259,20 +295,7 @@
 
     .tree-node .keys-label {
       font-size: 11px;
-      color: var(--ink);
-    }
-
-    /* Phone and up: Messages + Results stack; SQL/tree full width. */
-    @media (min-width: 720px) {
-      header {
-        padding-left: 1.5rem;
-        padding-right: 1.5rem;
-      }
-
-      main {
-        padding-left: 1.5rem;
-        padding-right: 1.5rem;
-      }
+      color: var(--node-ink);
     }
 
     /* Wide: Messages | Results side by side; SQL and tree span both. */
@@ -286,6 +309,7 @@
   </style>
 </head>
 <body>
+  <div class="page">
   <header>
     <h1>pagedb</h1>
     <p>Educational database engine — SQL plus a live B+ tree view.</p>
@@ -333,6 +357,7 @@
       </div>
     </section>
   </main>
+  </div>
 
   <script>
     (function () {
@@ -563,7 +588,7 @@
         marker.setAttribute("orient", "auto");
         var tip = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
         tip.setAttribute("points", "0 0, 8 3, 0 6");
-        tip.setAttribute("fill", "#3d3a34");
+        tip.setAttribute("fill", "#4f46e5");
         marker.appendChild(tip);
         defs.appendChild(marker);
         treeSvg.appendChild(defs);

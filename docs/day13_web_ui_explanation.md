@@ -207,6 +207,15 @@ node’s real width plus a gap so boxes never overlap.
 200 nodes we show “too large to draw” and skip the SVG. The API still
 returns the full structure if you want to inspect it another way.
 
+### Theme and layout
+
+Colors live in `:root` CSS variables at the top of `index.html` (lavender→blue
+page gradient, indigo accent, white rounded cards with soft shadow, amber
+internal nodes / mint leaves, soft red/green status text). All content sits
+in a centered `.page` shell (`max-width: 1100px`, `margin: 0 auto`, 16px side
+padding) so the UI stays middle-aligned on wide screens and full-width on
+phones. No CDN — still one offline HTML/CSS/JS file.
+
 ### Responsive layout
 
 The page is plain CSS and works from ~360px phone width up to wide desktop:
