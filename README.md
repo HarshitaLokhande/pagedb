@@ -5,6 +5,33 @@ single file using a pager, a B+ tree index, a tiny SQL layer, and a write-ahead
 log (WAL) for crash recovery. The goal is to show how these pieces fit together
 — not to compete with SQLite.
 
+## Features
+
+- **Pager** — fixed 4 KiB pages, in-memory cache, allocate/grow; defers
+  main-file writes inside a transaction
+- **B+ tree** — integer primary keys; point lookup, range scan, delete with
+  borrow/merge; byte-based leaf splits; `export_structure()` for the UI
+- **Variable-length records** — slot-directory leaves; values up to 1,000
+  bytes (tiny rows pack denser than the old fixed-slot layout)
+- **SQL** — `CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`,
+  `CREATE INDEX` / `DROP INDEX`, `BEGIN` / `COMMIT` / `ROLLBACK`, `EXPLAIN`
+- **SELECT extras** — `ORDER BY` (ASC/DESC), `LIMIT`, aggregates
+  (`COUNT(*)`, `MIN`, `MAX`)
+- **Secondary indexes** — hash+PK packed keys in a separate B+ tree per
+  indexed column; equality `INDEX_LOOKUP` with collision re-check
+- **WAL** — log pages before writing the main file; redo on open; one
+  fsync per COMMIT batch
+- **Transactions** — explicit `BEGIN`…`COMMIT` / `ROLLBACK`; autocommit
+  outside a transaction; dirty-page cap
+- **Planner / EXPLAIN** — rule-based access paths (`PK_POINT_LOOKUP`,
+  `PK_RANGE_SCAN`, `INDEX_LOOKUP`, `FULL_TABLE_SCAN`, plus aggregate
+  shortcuts); same plan object for EXPLAIN and execute
+- **File lock** — companion `*.db-lock` so only one process opens a given
+  database; in-process registry + per-`Database` thread lock
+- **CLI** — interactive SQL shell (`python -m pagedb_core.cli`)
+- **Web UI** — Flask single-page app: run SQL, show results / EXPLAIN, SVG
+  B+ tree view, five themes (Lavender, Ocean, Sunset, Forest, Midnight)
+
 ## Architecture
 
 ```text
@@ -20,35 +47,56 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
                  │      Database       │
                  │  tokenize → parse   │
                  │  → plan → execute   │
+                 │  (+ file lock)      │
                  └──────────┬──────────┘
                             │
          ┌──────────────────┼──────────────────┐
          ▼                  ▼                  ▼
-    Catalog +          Planner            B+ tree
-    row counts      (EXPLAIN path)      (per table)
-         │                  │                  │
-         └────────────┬─────┴──────────────────┘
-                      ▼
-               ┌─────────────┐         ┌──────────┐
-               │    Pager    │◄───────►│   WAL    │
-               │  4 KiB pages│  log    │ *.db-wal │
-               └──────┬──────┘  first  └──────────┘
-                      ▼
-               ┌─────────────┐
-               │  mydb.db    │
-               └─────────────┘
+    Catalog +          Planner            B+ trees
+    row counts      (EXPLAIN path)     (table + indexes)
+    free-list             │                  │
+         └────────────────┼──────────────────┘
+                          ▼
+                   ┌─────────────┐         ┌──────────┐
+                   │    Pager    │◄───────►│   WAL    │
+                   │  4 KiB pages│  log    │ *.db-wal │
+                   └──────┬──────┘  first  └──────────┘
+                          ▼
+                   ┌─────────────┐
+                   │  mydb.db    │
+                   └─────────────┘
 ```
 
 | Layer | Role |
 |-------|------|
 | **CLI** | Interactive SQL shell |
-| **Web UI** | Single-page Flask UI: run SQL, show results / EXPLAIN, draw the B+ tree as SVG |
-| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `CREATE INDEX` / `DROP INDEX` / `INSERT` / `SELECT` / `DELETE` / `UPDATE` / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
-| **Planner** | Rule-based access path (`PK_POINT_LOOKUP`, `PK_RANGE_SCAN`, `INDEX_LOOKUP`, `FULL_TABLE_SCAN`); powers `EXPLAIN` and the executor |
+| **Web UI** | Single-page Flask UI: run SQL, show results / EXPLAIN, draw the B+ tree as SVG, theme picker |
+| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `CREATE INDEX` / `DROP INDEX` / `INSERT` / `SELECT` (with `ORDER BY` / `LIMIT` / aggregates) / `DELETE` / `UPDATE` / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Planner** | Rule-based access path; powers `EXPLAIN` and the executor |
 | **Secondary indexes** | Hash+PK packed keys in a separate B+ tree per indexed column; equality `INDEX_LOOKUP` with collision re-check (PK must fit in 31 bits) |
-| **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge; `export_structure()` for the UI |
-| **Pager** | Fixed-size pages, cache, allocate; defers main-file writes inside a transaction |
+| **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge |
+| **Pager** | Fixed-size pages, cache, allocate; shared free-list reuse; defers main-file writes inside a transaction |
 | **WAL** | Log pages before writing the main file; redo on open; one fsync per COMMIT batch |
+| **File lock** | OS lock on `path-lock`; blocks a second process (and a second open in-process) |
+
+![B+ tree visualization](docs/tree.png)
+
+*(Add a screenshot of the web UI tree view at `docs/tree.png`.)*
+
+## Install
+
+Requires **Python 3.10+**.
+
+```bash
+# Runtime (Flask web UI)
+pip install -r requirements.txt
+
+# Dev / tests
+pip install -r requirements-dev.txt
+```
+
+No package install is required to import from the repo root: run modules
+with `python -m …` from the project directory.
 
 ## Quick start — CLI
 
@@ -80,10 +128,22 @@ id | name
 ---+-----
 2  | Bob
 1 row
-pagedb> EXPLAIN SELECT * FROM users WHERE id >= 1 AND id <= 2;
-Plan: PK_RANGE_SCAN on users
-Condition: id >= 1 AND id <= 2
-Estimated rows: ~2
+pagedb> CREATE INDEX idx_name ON users (name);
+OK.
+pagedb> EXPLAIN SELECT * FROM users WHERE name = 'Bob';
+Plan: INDEX_LOOKUP on users using idx_name
+Condition: name = 'Bob'
+Estimated rows: ~1
+pagedb> SELECT * FROM users ORDER BY name DESC LIMIT 1;
+id | name
+---+-----
+2  | Bob
+1 row
+pagedb> SELECT COUNT(*) FROM users;
+COUNT(*)
+--------
+2
+1 row
 pagedb> UPDATE users SET name = 'Robert' WHERE id = 2;
 1 row updated
 pagedb> DELETE FROM users WHERE id = 1;
@@ -98,20 +158,16 @@ Meta-commands (no semicolon needed): `.help`, `.tables`, `.exit`.
 
 SQL must end with `;`. You can split a statement across several lines.
 
-Transactions: `BEGIN` ... `COMMIT` groups many changes into one durable
+Transactions: `BEGIN` … `COMMIT` groups many changes into one durable
 unit (one WAL fsync for the batch). `ROLLBACK` undoes everything since
-`BEGIN`. Outside a transaction, each `INSERT` / `CREATE TABLE` /
-`DELETE` / `UPDATE` still autocommits on its own.
+`BEGIN`. Outside a transaction, each mutating statement still autocommits
+on its own.
 
-`EXPLAIN` shows the access path the executor will use (`PK_POINT_LOOKUP`,
-`PK_RANGE_SCAN`, `INDEX_LOOKUP`, or `FULL_TABLE_SCAN`) without changing any
-data. Full-scan estimates use the real per-table row count stored in the
-catalog. After `CREATE INDEX idx ON t (col)`, equality filters on `col`
+`EXPLAIN` shows the access path the executor will use without changing
+any data. After `CREATE INDEX idx ON t (col)`, equality filters on `col`
 use `INDEX_LOOKUP` (equality only; primary keys must fit in 31 bits).
 
 ## Web UI
-
-Install runtime dependencies (Flask) into your venv, then start the UI:
 
 ```bash
 pip install -r requirements.txt
@@ -128,25 +184,63 @@ The page has:
 - a messages / `EXPLAIN` area
 - a table dropdown and an SVG drawing of that table’s B+ tree
   (internal nodes above, leaves in a row, leaf links as arrows)
+- a **Theme** dropdown (Lavender, Ocean, Sunset, Forest, Midnight)
 
 `BEGIN` / `COMMIT` / `ROLLBACK` work across requests because the process
 keeps one shared `Database` object (requests are handled one at a time).
 Trees with more than 200 nodes show a “too large to draw” note instead
 of an SVG.
 
-## Tests
+## Testing
 
 ```bash
+# Quick suite (skips long stress tests)
+python -m pytest -m "not slow"
+
+# Full suite (includes randomized stress and large comparisons)
 python -m pytest
 ```
 
-All unit tests (pager, B+ tree, SQL, WAL, CLI helpers, web UI) should pass.
-Skip long stress tests with `python -m pytest -m "not slow"`.
+**287** tests in total; **13** are marked `@pytest.mark.slow`
+(randomized B+ tree stress, free-page reuse under load, large
+index-vs-scan comparisons), so the quick suite runs **274**. That quick
+suite is what you want for day-to-day checks.
+
+What the suite covers:
+
+- **Unit / integration** — pager, B+ tree (insert/delete/invariants),
+  SQL tokenize/parse/execute, planner/`EXPLAIN`, secondary indexes, WAL,
+  transactions, CLI helpers, web API, file lock
+- **Randomized tests against a dict** — fixed-seed insert/update/delete/
+  search sequences compare the B+ tree (and index paths) to a plain
+  Python `dict` oracle, plus `check_invariants()`
+- **Fault injection** — `tests/test_fault_injection.py` wraps `.db` /
+  `.db-wal` to simulate dropped unsynced bytes, torn main pages, truncated
+  WAL records, partial main flush after a durable WAL commit, and
+  idempotent redo
+- **Process-kill crash tests** — `tests/test_crash_real.py` runs a child
+  that hard-exits with `os._exit(1)` at planted points; the parent reopens
+  and checks recovery
+
+### What is *not* proven
+
+These tests are logic and process-level stress — **not** power-loss
+hardware validation. In particular they do **not** prove:
+
+- Real SSD / HDD / USB behavior under a sudden power cut
+- That the OS or hardware truly honored `fsync` (fault injection
+  *simulates* durability)
+- Disk sector remapping, bit rot, or device-block torn writes
+- Every possible crash instruction in the interpreter (only planted
+  hooks and wrapper-expressible faults)
+- Durability under `O_DIRECT` / write-through devices
 
 ## Benchmarks
 
 ```bash
 python benchmarks/bench.py
+python benchmarks/bench.py --density-only   # skip the slow 100k suite
+python benchmarks/bench.py --index-only     # full-scan vs INDEX_LOOKUP
 ```
 
 This creates `benchmarks/bench.db` (gitignored), times inserts and lookups,
@@ -191,9 +285,11 @@ Tiny values pack ~2.5× denser than the old fixed 100-byte slots (~37
 keys/leaf). Mixed sizes use more pages when payloads grow past the old
 100-byte cap; short rows still avoid paying for a full 100-byte pad.
 
-## Limitations and tradeoffs
+## Limitations
 
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
+- **No JOINs, GROUP BY, SUM/AVG, or nested queries** — the SQL surface is
+  intentionally small (`COUNT(*)` / `MIN` / `MAX` only for aggregates).
 - **Rule-based planner only** — no cost model. Secondary indexes support
   **equality only** (`WHERE indexed_col = value` → `INDEX_LOOKUP`); ranges
   still need the primary key. Index estimates use a fixed fraction of
@@ -217,7 +313,8 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 - **One table per tree** — each table owns its own B+ tree; the catalog on page 1
   remembers schemas, root pages, row counts, indexes, and the shared free-list
   head so pages freed by any table or index can be reused by any.
-- **Single-threaded** — no concurrent connections or locking protocol.
+- **Single writer** — a file lock allows one open `Database` per path; no
+  multi-connection MVCC or lock manager. Threads on one object are serialized.
 - **No nested transactions** — a second `BEGIN` (or `COMMIT`/`ROLLBACK`
   without `BEGIN`) raises `TransactionError`.
 - **Transaction dirty-page cap** — an explicit `BEGIN` … `COMMIT` may dirty at
@@ -225,8 +322,6 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
   `Database(..., max_txn_dirty_pages=...)`). Exceeding the cap auto-rolls the
   transaction back and raises `TransactionTooLargeError`; commit in smaller
   batches. Autocommit statements are unaffected.
-- **Crash recovery tested by simulation** — WAL redo is covered by tests that
-  simulate a crash (corrupt / missing commit), not by pulling the power cord.
-  An open transaction with no commit marker is discarded on reopen.
-
-
+- **Crash recovery tested by simulation and process kill** — WAL redo is
+  covered by fault-injection and `os._exit` child tests, not by pulling the
+  power cord. An open transaction with no commit marker is discarded on reopen.
