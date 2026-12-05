@@ -34,5 +34,13 @@ class TransactionError(PageDBError):
     """BEGIN / COMMIT / ROLLBACK used incorrectly (nested or missing BEGIN)."""
 
 
+class TransactionTooLargeError(PageDBError):
+    """
+    An explicit transaction dirtied more pages than MAX_TXN_DIRTY_PAGES.
+
+    The open transaction is rolled back automatically before this is raised.
+    """
+
+
 class DatabaseLockedError(PageDBError):
     """Another process or connection already holds the single-writer lock."""

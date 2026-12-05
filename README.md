@@ -206,6 +206,11 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 - **Single-threaded** — no concurrent connections or locking protocol.
 - **No nested transactions** — a second `BEGIN` (or `COMMIT`/`ROLLBACK`
   without `BEGIN`) raises `TransactionError`.
+- **Transaction dirty-page cap** — an explicit `BEGIN` … `COMMIT` may dirty at
+  most `MAX_TXN_DIRTY_PAGES` distinct pages (default **2,000**, overridable via
+  `Database(..., max_txn_dirty_pages=...)`). Exceeding the cap auto-rolls the
+  transaction back and raises `TransactionTooLargeError`; commit in smaller
+  batches. Autocommit statements are unaffected.
 - **Crash recovery tested by simulation** — WAL redo is covered by tests that
   simulate a crash (corrupt / missing commit), not by pulling the power cord.
   An open transaction with no commit marker is discarded on reopen.

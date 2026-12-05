@@ -16,10 +16,15 @@ defer writing the main file and defer the single WAL fsync until COMMIT.
 import os
 import struct
 
+from pagedb_core.errors import TransactionTooLargeError
 from pagedb_core.wal import Wal, wal_path_for
 
 # Every page in the file is exactly this many bytes (4 KiB).
 PAGE_SIZE = 4096
+
+# Default cap on distinct dirty pages inside one explicit transaction.
+# Database.__init__ can override this per connection.
+MAX_TXN_DIRTY_PAGES = 2000
 
 # Magic string written at the start of page 0 so we can recognize our files.
 MAGIC = b"PAGEDB01"
@@ -60,7 +65,9 @@ class Pager:
     close()                     flush and close the underlying file
     """
 
-    def __init__(self, path: str):
+    def __init__(
+        self, path: str, max_txn_dirty_pages: int = MAX_TXN_DIRTY_PAGES
+    ):
         """
         Open an existing database file, or create a brand-new one.
 
@@ -68,8 +75,13 @@ class Pager:
         ----------
         path : str
             Filesystem path to the .db file.
+        max_txn_dirty_pages : int
+            Cap on distinct dirty pages inside one explicit transaction.
         """
         self.path = path
+        if max_txn_dirty_pages < 1:
+            raise ValueError("max_txn_dirty_pages must be >= 1")
+        self.max_txn_dirty_pages = max_txn_dirty_pages
 
         # Small in-memory cache: page_number -> page_bytes.
         # Outside a transaction, write_page is write-through (cache + disk).
@@ -181,6 +193,19 @@ class Pager:
           discards the WAL pages (no commit marker).
         """
         data = bytes(data)
+
+        if self._in_transaction:
+            # Cap distinct dirty pages so one open txn cannot grow without bound.
+            # Re-writing an already-dirty page does not count against the limit.
+            if (
+                n not in self._dirty
+                and len(self._dirty) >= self.max_txn_dirty_pages
+            ):
+                raise TransactionTooLargeError(
+                    f"Transaction too large: would exceed MAX_TXN_DIRTY_PAGES "
+                    f"({self.max_txn_dirty_pages}). Commit in smaller batches."
+                )
+
         if use_wal:
             # One fsync per page outside a txn; batch fsync at COMMIT inside.
             self._wal.append_page(n, data, sync=not self._in_transaction)

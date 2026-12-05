@@ -13,6 +13,8 @@ import struct
 import tempfile
 import unittest
 
+import pytest
+
 from pagedb_core.database import Database
 from pagedb_core.pager import FORMAT_VERSION, HEADER_FORMAT, PAGE_SIZE
 
@@ -55,6 +57,7 @@ class TestSqlFreePages(unittest.TestCase):
     # Core reuse
     # ------------------------------------------------------------------
 
+    @pytest.mark.slow
     def test_reinsert_after_delete_does_not_grow_file(self) -> None:
         db = Database(self.path)
         try:
@@ -78,6 +81,7 @@ class TestSqlFreePages(unittest.TestCase):
         finally:
             db.close()
 
+    @pytest.mark.slow
     def test_reinsert_inside_transaction_does_not_grow_file(self) -> None:
         db = Database(self.path)
         try:
@@ -98,6 +102,7 @@ class TestSqlFreePages(unittest.TestCase):
         finally:
             db.close()
 
+    @pytest.mark.slow
     def test_rollback_delete_restores_free_list_and_rows(self) -> None:
         db = Database(self.path)
         try:
@@ -127,6 +132,7 @@ class TestSqlFreePages(unittest.TestCase):
         finally:
             db.close()
 
+    @pytest.mark.slow
     def test_reopen_after_deletes_keeps_free_list(self) -> None:
         db = Database(self.path)
         try:
@@ -152,6 +158,7 @@ class TestSqlFreePages(unittest.TestCase):
         finally:
             db2.close()
 
+    @pytest.mark.slow
     def test_two_tables_share_freed_pages(self) -> None:
         db = Database(self.path)
         try:

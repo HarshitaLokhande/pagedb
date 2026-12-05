@@ -24,6 +24,10 @@ in-memory cache, but the single COMMIT marker (and one fsync) is written
 only when COMMIT runs.  ROLLBACK restores pager cache, page count,
 catalog (including free-list head), and B+ tree roots to the state
 captured at BEGIN.
+
+An open transaction may dirty at most MAX_TXN_DIRTY_PAGES distinct pages
+(default 2,000; overridable via Database(..., max_txn_dirty_pages=...)).
+Exceeding the cap auto-rolls back and raises TransactionTooLargeError.
 """
 
 import struct
@@ -35,11 +39,12 @@ from pagedb_core.errors import (
     DuplicateTableError,
     SQLSyntaxError,
     TransactionError,
+    TransactionTooLargeError,
     UnknownTableError,
 )
 from pagedb_core.executor import TableInfo, execute_statement
 from pagedb_core.file_lock import FileLock
-from pagedb_core.pager import PAGE_SIZE, Pager
+from pagedb_core.pager import MAX_TXN_DIRTY_PAGES, PAGE_SIZE, Pager
 from pagedb_core.parser import (
     Begin,
     Commit,
@@ -62,8 +67,11 @@ class Database:
     Open (or create) a database file and run simple SQL statements.
     """
 
-    def __init__(self, path: str):
+    def __init__(
+        self, path: str, max_txn_dirty_pages: int = MAX_TXN_DIRTY_PAGES
+    ):
         self.path = path
+        self.max_txn_dirty_pages = max_txn_dirty_pages
         # Serialize statements from multiple threads on this object.
         self._thread_lock = threading.Lock()
         # Single-writer OS lock on the companion path+"-lock" file.
@@ -71,7 +79,7 @@ class Database:
         self._file_lock.acquire()
 
         try:
-            self.pager = Pager(path)
+            self.pager = Pager(path, max_txn_dirty_pages=max_txn_dirty_pages)
             self.tables: dict[str, TableInfo] = {}
             self.trees: dict[str, BPlusTree] = {}
             # Shared by every SQL table tree; head persisted in the catalog.
@@ -125,13 +133,24 @@ class Database:
                 return {"ok": True, "action": "rollback"}
 
             # --- data / schema statements ---
-            result = execute_statement(
-                stmt,
-                self.tables,
-                self.trees,
-                create_table_cb=self._create_table,
-                sync_root_cb=self._sync_root,
-            )
+            try:
+                result = execute_statement(
+                    stmt,
+                    self.tables,
+                    self.trees,
+                    create_table_cb=self._create_table,
+                    sync_root_cb=self._sync_root,
+                )
+            except TransactionTooLargeError as exc:
+                # Undo every change since BEGIN so the DB stays consistent.
+                if self.pager.in_transaction:
+                    self._rollback()
+                raise TransactionTooLargeError(
+                    f"Transaction too large: exceeded MAX_TXN_DIRTY_PAGES "
+                    f"({self.max_txn_dirty_pages}). The transaction was "
+                    f"rolled back. Commit in smaller batches to stay under "
+                    f"the limit."
+                ) from exc
             # Autocommit only when we are NOT inside an explicit transaction.
             if (
                 isinstance(stmt, (CreateTable, Insert, Delete, Update))
