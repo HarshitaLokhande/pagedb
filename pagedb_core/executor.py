@@ -35,6 +35,7 @@ from pagedb_core.indexutil import (
 )
 from pagedb_core.parser import (
     Aggregate,
+    AggCompareSubqueryWhere,
     AggCompareWhere,
     AlterTableAddColumn,
     AndWhere,
@@ -44,6 +45,7 @@ from pagedb_core.parser import (
     BoolOr,
     ColCompareWhere,
     Commit,
+    CompareSubqueryWhere,
     CompareWhere,
     CreateIndex,
     CreateTable,
@@ -52,6 +54,7 @@ from pagedb_core.parser import (
     DropTable,
     EqualWhere,
     Explain,
+    InSubqueryWhere,
     InWhere,
     Insert,
     IsNotNullWhere,
@@ -81,12 +84,16 @@ from pagedb_core.planner import (
     JoinPlan,
     Plan,
     ROW_COUNT,
+    SubqueryPlan,
     _bare_output_name,
     _plan_for,
     _unqualify_where_for_table,
     format_plan_lines,
     plan_statement,
 )
+
+# id(Select) → SubqueryPlan for the current statement.
+SubqueryMap = dict[int, SubqueryPlan]
 from pagedb_core.rowcodec import decode_row, encode_row
 
 
@@ -436,6 +443,59 @@ def _exec_explain(
     }
 
 
+def _subquery_map_from_plan(plan: Plan) -> SubqueryMap:
+    """Flatten this plan's subquery tree into id(Select) → SubqueryPlan."""
+    mapping: SubqueryMap = {}
+    for sq in plan.subqueries:
+        mapping[id(sq.select)] = sq
+        mapping.update(_subquery_map_from_plan(sq.plan))
+    return mapping
+
+
+def _materialize_subqueries(
+    plan: Plan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+) -> SubqueryMap:
+    """
+    Evaluate every uncorrelated subquery once and cache on SubqueryPlan.
+
+    Nested subqueries are materialized before their parent.  The same
+    Plan object EXPLAIN showed is the one we execute.
+    """
+    for sq in plan.subqueries:
+        # Depth-first: nested plans first.
+        _materialize_subqueries(
+            sq.plan, tables, trees, indexes, index_trees
+        )
+        if sq.cached:
+            continue
+        result = _execute_planned_select(
+            sq.select,
+            sq.plan,
+            tables,
+            trees,
+            indexes,
+            index_trees,
+            subq_map=_subquery_map_from_plan(sq.plan),
+        )
+        rows = result["rows"]
+        if sq.kind == "scalar":
+            if len(rows) > 1:
+                raise SQLSyntaxError(
+                    "Scalar subquery returned more than one row"
+                )
+            sq.cached_scalar = rows[0][0] if rows else None
+            sq.cached_values = None
+        else:
+            sq.cached_values = [row[0] for row in rows]
+            sq.cached_scalar = None
+        sq.cached = True
+    return _subquery_map_from_plan(plan)
+
+
 def _normalize_insert_values(
     info: TableInfo,
     columns: Optional[list[str]],
@@ -591,9 +651,30 @@ def _exec_select(
     index_trees: dict[str, BPlusTree],
 ) -> dict:
     plan = plan_statement(stmt, tables, indexes)
+    subq_map = _materialize_subqueries(
+        plan, tables, trees, indexes, index_trees
+    )
+    return _execute_planned_select(
+        stmt, plan, tables, trees, indexes, index_trees, subq_map
+    )
+
+
+def _execute_planned_select(
+    stmt: Select,
+    plan: Plan,
+    tables: dict[str, TableInfo],
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+    subq_map: Optional[SubqueryMap] = None,
+) -> dict:
+    """Run a SELECT using an already-built Plan (and optional subquery cache)."""
+    if subq_map is None:
+        subq_map = {}
+
     if plan.joins:
         return _exec_join_select(
-            stmt, plan, tables, trees, indexes, index_trees
+            stmt, plan, tables, trees, indexes, index_trees, subq_map
         )
 
     info = _get_table(tables, stmt.table)
@@ -601,8 +682,10 @@ def _exec_select(
 
     # GROUP BY / multi-aggregate hash path (same plan object as EXPLAIN).
     if _uses_hash_aggregate(plan):
-        pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
-        return _exec_group_select(stmt, plan, info, pairs)
+        pairs = _fetch_pairs(
+            plan, info, tree, indexes, index_trees, subq_map
+        )
+        return _exec_group_select(stmt, plan, info, pairs, subq_map)
 
     if plan.access_method == ROW_COUNT:
         return _aggregate_result(stmt, plan, [(info.row_count,)])
@@ -619,7 +702,9 @@ def _exec_select(
             return _aggregate_result(stmt, plan, [])
         return _aggregate_result(stmt, plan, [(entry[0],)])
 
-    pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
+    pairs = _fetch_pairs(
+        plan, info, tree, indexes, index_trees, subq_map
+    )
 
     if plan.aggregate is not None and plan.group_by is None:
         return _exec_aggregate_over_pairs(stmt, plan, info, pairs)
@@ -638,16 +723,9 @@ def _exec_select(
         elif plan.order_by.direction == "DESC":
             rows.reverse()
 
-    if stmt.select_list is None:
-        out_cols = list(info.col_names)
-        projected = rows
-    else:
-        out_cols = []
-        indices = []
-        for col, alias in stmt.select_list:
-            indices.append(info.col_names.index(col))
-            out_cols.append(alias if alias is not None else col)
-        projected = [tuple(row[i] for i in indices) for row in rows]
+    out_cols, projected = _project_rows(
+        stmt, plan, info, rows, subq_map
+    )
 
     if plan.distinct:
         projected = _distinct_rows(projected)
@@ -670,6 +748,77 @@ def _exec_select(
     return {"columns": out_cols, "rows": projected}
 
 
+def _project_rows(
+    stmt: Select,
+    plan: Plan,
+    info: TableInfo,
+    rows: list[tuple],
+    subq_map: SubqueryMap,
+) -> tuple[list[str], list[tuple]]:
+    """Project SELECT list / select_items (including scalar subqueries)."""
+    items = plan.select_items if plan.select_items is not None else None
+    if items is not None and any(
+        it.subquery is not None or it.aggregate is not None for it in items
+    ):
+        # Plain + scalar-subquery projection (no GROUP BY).
+        if any(it.aggregate is not None for it in items):
+            # Aggregates go through the group path; should not land here.
+            raise SQLSyntaxError(
+                "Internal error: aggregate select_items in plain project"
+            )
+        out_cols: list[str] = []
+        projected: list[tuple] = []
+        for item in items:
+            if item.alias is not None:
+                out_cols.append(item.alias)
+            elif item.subquery is not None:
+                out_cols.append("(subquery)")
+            else:
+                assert item.column is not None
+                out_cols.append(item.column)
+        for row in rows:
+            vals: list = []
+            for item in items:
+                if item.subquery is not None:
+                    sq = subq_map.get(id(item.subquery))
+                    if sq is None or not sq.cached:
+                        raise SQLSyntaxError(
+                            "Internal error: scalar subquery not cached"
+                        )
+                    vals.append(sq.cached_scalar)
+                else:
+                    assert item.column is not None
+                    vals.append(row[info.col_names.index(item.column)])
+            projected.append(tuple(vals))
+        return out_cols, projected
+
+    if stmt.select_list is None and items is None:
+        return list(info.col_names), rows
+
+    if items is not None:
+        # select_items that are only plain columns (e.g. aliased aggs already
+        # handled elsewhere) — treat like a column list.
+        out_cols = []
+        indices = []
+        for item in items:
+            assert item.column is not None
+            indices.append(info.col_names.index(item.column))
+            out_cols.append(
+                item.alias if item.alias is not None else item.column
+            )
+        projected = [tuple(row[i] for i in indices) for row in rows]
+        return out_cols, projected
+
+    assert stmt.select_list is not None
+    out_cols = []
+    indices = []
+    for col, alias in stmt.select_list:
+        indices.append(info.col_names.index(col))
+        out_cols.append(alias if alias is not None else col)
+    projected = [tuple(row[i] for i in indices) for row in rows]
+    return out_cols, projected
+
+
 def _exec_join_select(
     stmt: Select,
     plan: Plan,
@@ -677,8 +826,11 @@ def _exec_join_select(
     trees: dict[str, BPlusTree],
     indexes: dict[str, IndexInfo],
     index_trees: dict[str, BPlusTree],
+    subq_map: Optional[SubqueryMap] = None,
 ) -> dict:
     """Run a join plan, then project / group / order / limit."""
+    if subq_map is None:
+        subq_map = {}
     left_corr = plan.table_alias or plan.table
     left_push = plan.pushed_filters.get(left_corr)
     rows = _scan_table_as_dicts(
@@ -1508,8 +1660,11 @@ def _exec_group_select(
     plan: Plan,
     info: TableInfo,
     pairs: list[tuple[int, bytes]],
+    subq_map: Optional[SubqueryMap] = None,
 ) -> dict:
     """Hash-aggregate groups, apply HAVING, project, ORDER BY, LIMIT."""
+    if subq_map is None:
+        subq_map = {}
     items = _effective_select_items(stmt, info)
     group_cols = list(stmt.group_by or [])
     group_indices = [info.col_names.index(c) for c in group_cols]
@@ -1606,7 +1761,11 @@ def _exec_group_select(
                 having_map.get(n) for n in having_names
             )
             if not _eval_having(
-                plan.having, having_names, having_row, having_map
+                plan.having,
+                having_names,
+                having_row,
+                having_map,
+                subq_map,
             ):
                 continue
         result_rows.append(tuple(out_row_vals))
@@ -1699,9 +1858,10 @@ def _eval_having(
     col_names: list[str],
     row: tuple,
     value_map: dict[str, Any],
+    subq_map: Optional[SubqueryMap] = None,
 ) -> bool:
     """HAVING uses the same 3-valued logic as WHERE, plus aggregates."""
-    result = _eval_having_tri(expr, col_names, row, value_map)
+    result = _eval_having_tri(expr, col_names, row, value_map, subq_map)
     return result is True
 
 
@@ -1710,6 +1870,7 @@ def _eval_having_tri(
     col_names: list[str],
     row: tuple,
     value_map: dict[str, Any],
+    subq_map: Optional[SubqueryMap] = None,
 ) -> Optional[bool]:
     if expr is None:
         return True
@@ -1717,22 +1878,41 @@ def _eval_having_tri(
         label = aggregate_label(expr.aggregate)
         left = value_map[label] if label in value_map else None
         return _sql_compare(expr.op, left, expr.value)
+    if isinstance(expr, AggCompareSubqueryWhere):
+        label = aggregate_label(expr.aggregate)
+        left = value_map[label] if label in value_map else None
+        sq = (subq_map or {}).get(id(expr.subquery))
+        if sq is None or not sq.cached:
+            raise SQLSyntaxError(
+                "Internal error: HAVING subquery not cached"
+            )
+        return _sql_compare(expr.op, left, sq.cached_scalar)
     if isinstance(expr, NotWhere):
         return _tri_not(
-            _eval_having_tri(expr.expr, col_names, row, value_map)
+            _eval_having_tri(
+                expr.expr, col_names, row, value_map, subq_map
+            )
         )
     if isinstance(expr, BoolAnd):
         return _tri_and(
-            _eval_having_tri(expr.left, col_names, row, value_map),
-            _eval_having_tri(expr.right, col_names, row, value_map),
+            _eval_having_tri(
+                expr.left, col_names, row, value_map, subq_map
+            ),
+            _eval_having_tri(
+                expr.right, col_names, row, value_map, subq_map
+            ),
         )
     if isinstance(expr, BoolOr):
         return _tri_or(
-            _eval_having_tri(expr.left, col_names, row, value_map),
-            _eval_having_tri(expr.right, col_names, row, value_map),
+            _eval_having_tri(
+                expr.left, col_names, row, value_map, subq_map
+            ),
+            _eval_having_tri(
+                expr.right, col_names, row, value_map, subq_map
+            ),
         )
     # Column / alias predicates reuse the WHERE evaluator.
-    return _eval_where_tri(expr, col_names, row)
+    return _eval_where_tri(expr, col_names, row, subq_map)
 
 
 def _exec_delete(
@@ -1747,8 +1927,14 @@ def _exec_delete(
     tree = trees[stmt.table]
     table_indexes = _indexes_on_table(indexes, stmt.table)
     plan = plan_statement(stmt, tables, indexes)
+    subq_map = _materialize_subqueries(
+        plan, tables, trees, indexes, index_trees
+    )
 
-    pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
+    # Collect matching rows first, then delete (subquery sees pre-change state).
+    pairs = _fetch_pairs(
+        plan, info, tree, indexes, index_trees, subq_map
+    )
 
     deleted = 0
     for key, old_payload in pairs:
@@ -1803,7 +1989,13 @@ def _exec_update(
         )
 
     assignment_map = dict(coerced_assignments)
-    pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
+    subq_map = _materialize_subqueries(
+        plan, tables, trees, indexes, index_trees
+    )
+    # Collect matching rows first, then update (subquery sees pre-change state).
+    pairs = _fetch_pairs(
+        plan, info, tree, indexes, index_trees, subq_map
+    )
 
     updated = 0
     for key, old_payload in pairs:
@@ -1945,6 +2137,7 @@ def _eval_where_tri(
     expr: Optional[WhereExpr],
     col_names: list[str],
     row: tuple,
+    subq_map: Optional[SubqueryMap] = None,
 ) -> Optional[bool]:
     if expr is None:
         return True
@@ -1974,7 +2167,7 @@ def _eval_where_tri(
         result: Optional[bool] = True
         for c in expr.conditions:
             result = _tri_and(
-                result, _eval_where_tri(c, col_names, row)
+                result, _eval_where_tri(c, col_names, row, subq_map)
             )
         return result
 
@@ -2002,6 +2195,51 @@ def _eval_where_tri(
             return None
         return False
 
+    if isinstance(expr, CompareSubqueryWhere):
+        sq = (subq_map or {}).get(id(expr.subquery))
+        if sq is None or not sq.cached:
+            raise SQLSyntaxError(
+                "Internal error: scalar subquery not cached"
+            )
+        return _sql_compare(
+            expr.op,
+            row[col_names.index(expr.column)],
+            sq.cached_scalar,
+        )
+
+    if isinstance(expr, InSubqueryWhere):
+        val = row[col_names.index(expr.column)]
+        sq = (subq_map or {}).get(id(expr.subquery))
+        if sq is None or not sq.cached or sq.cached_values is None:
+            raise SQLSyntaxError(
+                "Internal error: IN subquery not cached"
+            )
+        candidates = sq.cached_values
+        if val is None:
+            return None
+        matched = False
+        saw_null = False
+        for candidate in candidates:
+            if candidate is None:
+                saw_null = True
+                continue
+            eq = _sql_compare("=", val, candidate)
+            if eq is True:
+                matched = True
+                break
+        if expr.negated:
+            # NOT IN: any NULL in the list → never TRUE.
+            if matched:
+                return False
+            if saw_null:
+                return None
+            return True
+        if matched:
+            return True
+        if saw_null:
+            return None
+        return False
+
     if isinstance(expr, BetweenWhere):
         val = row[col_names.index(expr.column)]
         return _tri_and(
@@ -2016,18 +2254,20 @@ def _eval_where_tri(
         return row[col_names.index(expr.column)] is not None
 
     if isinstance(expr, NotWhere):
-        return _tri_not(_eval_where_tri(expr.expr, col_names, row))
+        return _tri_not(
+            _eval_where_tri(expr.expr, col_names, row, subq_map)
+        )
 
     if isinstance(expr, BoolAnd):
         return _tri_and(
-            _eval_where_tri(expr.left, col_names, row),
-            _eval_where_tri(expr.right, col_names, row),
+            _eval_where_tri(expr.left, col_names, row, subq_map),
+            _eval_where_tri(expr.right, col_names, row, subq_map),
         )
 
     if isinstance(expr, BoolOr):
         return _tri_or(
-            _eval_where_tri(expr.left, col_names, row),
-            _eval_where_tri(expr.right, col_names, row),
+            _eval_where_tri(expr.left, col_names, row, subq_map),
+            _eval_where_tri(expr.right, col_names, row, subq_map),
         )
 
     raise SQLSyntaxError(
@@ -2039,13 +2279,14 @@ def eval_where(
     expr: Optional[WhereExpr],
     col_names: list[str],
     row: tuple,
+    subq_map: Optional[SubqueryMap] = None,
 ) -> bool:
     """
     Evaluate a WHERE expression against one decoded row.
 
     Only SQL TRUE keeps the row (unknown / false → not selected).
     """
-    result = _eval_where_tri(expr, col_names, row)
+    result = _eval_where_tri(expr, col_names, row, subq_map)
     return result is True
 
 
@@ -2053,12 +2294,15 @@ def _apply_where_filter(
     info: TableInfo,
     pairs: list[tuple[int, bytes]],
     plan: Plan,
+    subq_map: Optional[SubqueryMap] = None,
 ) -> list[tuple[int, bytes]]:
     if plan.where_filter is not None:
         matched: list[tuple[int, bytes]] = []
         for k, v in pairs:
             row = _decode_full_row(info, k, v)
-            if eval_where(plan.where_filter, info.col_names, row):
+            if eval_where(
+                plan.where_filter, info.col_names, row, subq_map
+            ):
                 matched.append((k, v))
         return matched
 
@@ -2084,6 +2328,7 @@ def _fetch_pairs(
     tree: BPlusTree,
     indexes: Optional[dict[str, IndexInfo]] = None,
     index_trees: Optional[dict[str, BPlusTree]] = None,
+    subq_map: Optional[SubqueryMap] = None,
 ) -> list[tuple[int, bytes]]:
     if indexes is None:
         indexes = {}
@@ -2098,12 +2343,12 @@ def _fetch_pairs(
             pairs: list[tuple[int, bytes]] = []
         else:
             pairs = [(plan.condition.value, raw)]
-        return _apply_where_filter(info, pairs, plan)
+        return _apply_where_filter(info, pairs, plan, subq_map)
 
     if plan.access_method == PK_RANGE_SCAN:
         assert isinstance(plan.condition, RangeWhere)
         pairs = tree.range_scan(plan.condition.low, plan.condition.high)
-        return _apply_where_filter(info, pairs, plan)
+        return _apply_where_filter(info, pairs, plan, subq_map)
 
     if plan.access_method == INDEX_LOOKUP:
         assert isinstance(plan.condition, EqualWhere)
@@ -2130,11 +2375,11 @@ def _fetch_pairs(
             if not _sql_equals(row[col_index], plan.condition.value):
                 continue
             pairs.append((pk, raw))
-        return _apply_where_filter(info, pairs, plan)
+        return _apply_where_filter(info, pairs, plan, subq_map)
 
     if plan.access_method == FULL_TABLE_SCAN:
         pairs = tree.range_scan(-(2**63), 2**63 - 1)
-        return _apply_where_filter(info, pairs, plan)
+        return _apply_where_filter(info, pairs, plan, subq_map)
 
     raise SQLSyntaxError(f"Unknown access method: {plan.access_method!r}")
 

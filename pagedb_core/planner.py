@@ -30,15 +30,18 @@ from typing import Optional, Union
 from pagedb_core.errors import SQLSyntaxError, UnknownTableError
 from pagedb_core.parser import (
     Aggregate,
+    AggCompareSubqueryWhere,
     AggCompareWhere,
     AndWhere,
     BetweenWhere,
     BoolAnd,
     BoolOr,
     ColCompareWhere,
+    CompareSubqueryWhere,
     CompareWhere,
     Delete,
     EqualWhere,
+    InSubqueryWhere,
     InWhere,
     IsNotNullWhere,
     IsNullWhere,
@@ -98,6 +101,26 @@ class JoinPlan:
     # WHERE pushdown applied to the right table before / during the join.
     pushed_where: Optional[WhereExpr] = None
 
+
+@dataclass
+class SubqueryPlan:
+    """
+    One uncorrelated subquery attached to an outer Plan.
+
+    kind is "scalar" (must yield ≤1 row) or "in" (value list).
+    The executor evaluates each once and caches the result on this object.
+    """
+
+    index: int  # 1-based, for EXPLAIN
+    kind: str  # "scalar" | "in"
+    select: Select
+    plan: "Plan"
+    # Runtime cache (filled once by the executor for this statement).
+    cached: bool = False
+    cached_scalar: object = None
+    cached_values: Optional[list] = None
+
+
 # INT bounds used when a PK range is open on one side.
 _PK_MIN = -(2**63)
 _PK_MAX = 2**63 - 1
@@ -156,6 +179,8 @@ class Plan:
     join_order: list[str] = field(default_factory=list)
     # Leftmost table scan estimate (EXPLAIN); estimated_rows is final.
     base_estimated_rows: Optional[int] = None
+    # Uncorrelated subqueries in WHERE / HAVING / SELECT list.
+    subqueries: list[SubqueryPlan] = field(default_factory=list)
 
 
 def plan_statement(
@@ -176,14 +201,115 @@ def plan_statement(
         indexes = {}
 
     if isinstance(stmt, Select):
-        return _plan_select(stmt, tables, indexes)
+        plan = _plan_select(stmt, tables, indexes)
+        return _attach_subqueries(
+            plan,
+            tables,
+            indexes,
+            where=stmt.where,
+            having=stmt.having,
+            select_items=stmt.select_items,
+        )
 
     if isinstance(stmt, (Update, Delete)):
-        return _plan_for(stmt.table, stmt.where, tables, indexes)
+        plan = _plan_for(stmt.table, stmt.where, tables, indexes)
+        return _attach_subqueries(
+            plan, tables, indexes, where=stmt.where
+        )
 
     raise SQLSyntaxError(
         f"Cannot plan statement type: {type(stmt).__name__}"
     )
+
+
+def _subquery_column_count(stmt: Select, tables: dict) -> int:
+    """How many columns a subquery SELECT produces."""
+    if stmt.aggregate is not None and stmt.select_items is None:
+        return 1
+    if stmt.select_items is not None:
+        return len(stmt.select_items)
+    if stmt.select_list is not None:
+        return len(stmt.select_list)
+    info = tables.get(stmt.table)
+    if info is None:
+        raise UnknownTableError(f"Unknown table: {stmt.table!r}")
+    return len(info.col_names)
+
+
+def _require_one_column_subquery(stmt: Select, tables: dict) -> None:
+    n = _subquery_column_count(stmt, tables)
+    if n != 1:
+        raise SQLSyntaxError(
+            f"Subquery must return exactly one column, got {n}"
+        )
+
+
+def _walk_subquery_selects(
+    expr: Optional[WhereExpr],
+) -> list[tuple[str, Select]]:
+    """Collect (kind, Select) pairs from a WHERE/HAVING tree."""
+    if expr is None:
+        return []
+    if isinstance(expr, CompareSubqueryWhere):
+        return [("scalar", expr.subquery)]
+    if isinstance(expr, InSubqueryWhere):
+        return [("in", expr.subquery)]
+    if isinstance(expr, AggCompareSubqueryWhere):
+        return [("scalar", expr.subquery)]
+    if isinstance(expr, NotWhere):
+        return _walk_subquery_selects(expr.expr)
+    if isinstance(expr, (BoolAnd, BoolOr)):
+        return _walk_subquery_selects(expr.left) + _walk_subquery_selects(
+            expr.right
+        )
+    if isinstance(expr, AndWhere):
+        out: list[tuple[str, Select]] = []
+        for c in expr.conditions:
+            out.extend(_walk_subquery_selects(c))
+        return out
+    return []
+
+
+def _attach_subqueries(
+    plan: Plan,
+    tables: dict,
+    indexes: dict,
+    *,
+    where: Optional[WhereExpr] = None,
+    having: Optional[WhereExpr] = None,
+    select_items: Optional[list[SelectItem]] = None,
+) -> Plan:
+    """
+    Plan every uncorrelated subquery referenced by this statement and
+    hang SubqueryPlan entries on `plan` (same object EXPLAIN uses).
+    """
+    found: list[tuple[str, Select]] = []
+    found.extend(_walk_subquery_selects(where))
+    found.extend(_walk_subquery_selects(having))
+    if select_items is not None:
+        for item in select_items:
+            if item.subquery is not None:
+                found.append(("scalar", item.subquery))
+
+    # Deduplicate by object identity (same AST node → one cache slot).
+    seen: set[int] = set()
+    unique: list[tuple[str, Select]] = []
+    for kind, sel in found:
+        sid = id(sel)
+        if sid in seen:
+            continue
+        seen.add(sid)
+        unique.append((kind, sel))
+
+    subplans: list[SubqueryPlan] = []
+    for i, (kind, sel) in enumerate(unique, start=1):
+        _require_one_column_subquery(sel, tables)
+        inner = plan_statement(sel, tables, indexes)
+        subplans.append(
+            SubqueryPlan(index=i, kind=kind, select=sel, plan=inner)
+        )
+    plan.subqueries = subplans
+    return plan
 
 
 def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
@@ -422,6 +548,18 @@ def _rewrite_where_cols(
             column=_rewrite_col_ref(expr.column, scope, context=context),
             values=list(expr.values),
         )
+    if isinstance(expr, CompareSubqueryWhere):
+        return CompareSubqueryWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context),
+            op=expr.op,
+            subquery=expr.subquery,
+        )
+    if isinstance(expr, InSubqueryWhere):
+        return InSubqueryWhere(
+            column=_rewrite_col_ref(expr.column, scope, context=context),
+            subquery=expr.subquery,
+            negated=expr.negated,
+        )
     if isinstance(expr, BetweenWhere):
         return BetweenWhere(
             column=_rewrite_col_ref(expr.column, scope, context=context),
@@ -463,6 +601,20 @@ def _rewrite_where_cols(
             ),
             op=expr.op,
             value=expr.value,
+        )
+    if isinstance(expr, AggCompareSubqueryWhere):
+        agg = expr.aggregate
+        new_col = (
+            _rewrite_col_ref(agg.column, scope, context=context)
+            if agg.column is not None
+            else None
+        )
+        return AggCompareSubqueryWhere(
+            aggregate=Aggregate(
+                func=agg.func, column=new_col, distinct=agg.distinct
+            ),
+            op=expr.op,
+            subquery=expr.subquery,
         )
     return expr
 
@@ -537,6 +689,18 @@ def _unqualify_where_for_table(
         return LikeWhere(column=strip(expr.column), pattern=expr.pattern)
     if isinstance(expr, InWhere):
         return InWhere(column=strip(expr.column), values=list(expr.values))
+    if isinstance(expr, CompareSubqueryWhere):
+        return CompareSubqueryWhere(
+            column=strip(expr.column),
+            op=expr.op,
+            subquery=expr.subquery,
+        )
+    if isinstance(expr, InSubqueryWhere):
+        return InSubqueryWhere(
+            column=strip(expr.column),
+            subquery=expr.subquery,
+            negated=expr.negated,
+        )
     if isinstance(expr, BetweenWhere):
         return BetweenWhere(
             column=strip(expr.column), low=expr.low, high=expr.high
@@ -1117,6 +1281,8 @@ def _select_output_names(stmt: Select, info) -> list[str]:
                 names.append(item.alias)
             elif item.aggregate is not None:
                 names.append(aggregate_label(item.aggregate))
+            elif item.subquery is not None:
+                names.append("(subquery)")
             else:
                 assert item.column is not None
                 names.append(item.column)
@@ -1406,7 +1572,10 @@ def _where_columns(expr: WhereExpr) -> list[str]:
         return [expr.column]
     if isinstance(expr, ColCompareWhere):
         return [expr.left, expr.right]
-    if isinstance(expr, (InWhere, BetweenWhere, RangeWhere)):
+    if isinstance(
+        expr,
+        (InWhere, BetweenWhere, RangeWhere, CompareSubqueryWhere, InSubqueryWhere),
+    ):
         return [expr.column]
     if isinstance(expr, AndWhere):
         cols: list[str] = []
@@ -1418,6 +1587,10 @@ def _where_columns(expr: WhereExpr) -> list[str]:
     if isinstance(expr, (BoolAnd, BoolOr)):
         return _where_columns(expr.left) + _where_columns(expr.right)
     if isinstance(expr, AggCompareWhere):
+        if expr.aggregate.column is not None:
+            return [expr.aggregate.column]
+        return []
+    if isinstance(expr, AggCompareSubqueryWhere):
         if expr.aggregate.column is not None:
             return [expr.aggregate.column]
         return []
@@ -1753,12 +1926,39 @@ def format_plan_lines(plan: Plan) -> list[str]:
     if plan.limit is not None:
         lines.append(f"Limit: {plan.limit}")
 
+    lines.extend(_format_subquery_lines(plan))
+
     # Rough estimate — see Plan docstring for how each access method
     # is scored (fixed fractions / window width; ignores residual
     # selectivity).
     lines.append(f"Estimated rows: ~{plan.estimated_rows}")
     if plan.estimated_groups is not None:
         lines.append(f"Estimated groups: ~{plan.estimated_groups}")
+    return lines
+
+
+def _format_subquery_lines(plan: Plan) -> list[str]:
+    """EXPLAIN lines for each uncorrelated subquery on this plan."""
+    lines: list[str] = []
+    for sq in plan.subqueries:
+        inner_access = sq.plan.access_method
+        if (
+            inner_access == INDEX_LOOKUP
+            and sq.plan.index_name is not None
+        ):
+            access_detail = (
+                f"{inner_access} on {sq.plan.table} "
+                f"using {sq.plan.index_name}"
+            )
+        else:
+            access_detail = f"{inner_access} on {sq.plan.table}"
+        lines.append(
+            f"Subquery {sq.index}: uncorrelated, cached "
+            f"[{sq.kind}] {access_detail}"
+        )
+        # Nested subqueries inside this one.
+        for nested in _format_subquery_lines(sq.plan):
+            lines.append(f"  {nested}")
     return lines
 
 

@@ -25,10 +25,12 @@ Supported shapes (keywords already uppercased by the tokenizer):
     ROLLBACK
 
 WHERE expressions support = != <> < <= > >=, IS NULL / IS NOT NULL,
-AND, OR, NOT, parentheses, IN (list), BETWEEN a AND b, and LIKE with
-% / _ on TEXT.  Precedence: NOT, then AND, then OR.  Simple legacy
-shapes still canonicalize to EqualWhere / RangeWhere / AndWhere so
-older planner tests keep working.
+AND, OR, NOT, parentheses, IN (list), IN / NOT IN (SELECT ...),
+BETWEEN a AND b, LIKE with % / _ on TEXT, and uncorrelated scalar
+subqueries (col <op> (SELECT ...)).  Scalar subqueries also work in
+the SELECT list and HAVING.  Precedence: NOT, then AND, then OR.
+Simple legacy shapes still canonicalize to EqualWhere / RangeWhere /
+AndWhere so older planner tests keep working.
 """
 
 from dataclasses import dataclass, field
@@ -161,6 +163,24 @@ class InWhere:
 
 
 @dataclass
+class CompareSubqueryWhere:
+    """col <op> (SELECT ...) — uncorrelated scalar subquery."""
+
+    column: str
+    op: str  # = != <> < <= > >=
+    subquery: "Select"
+
+
+@dataclass
+class InSubqueryWhere:
+    """col IN (SELECT ...) / col NOT IN (SELECT ...)."""
+
+    column: str
+    subquery: "Select"
+    negated: bool = False
+
+
+@dataclass
 class BetweenWhere:
     column: str
     low: LiteralValue
@@ -220,11 +240,12 @@ class Aggregate:
 
 @dataclass
 class SelectItem:
-    """One SELECT projection: a plain column or an aggregate (optional alias)."""
+    """One SELECT projection: column, aggregate, or scalar subquery."""
 
     column: Optional[str] = None
     aggregate: Optional[Aggregate] = None
     alias: Optional[str] = None
+    subquery: Optional["Select"] = None
 
 
 @dataclass
@@ -234,6 +255,15 @@ class AggCompareWhere:
     aggregate: Aggregate
     op: str  # = != <> < <= > >=
     value: LiteralValue
+
+
+@dataclass
+class AggCompareSubqueryWhere:
+    """HAVING predicate: aggregate <op> (SELECT ...)."""
+
+    aggregate: Aggregate
+    op: str  # = != <> < <= > >=
+    subquery: "Select"
 
 
 @dataclass
@@ -255,6 +285,8 @@ WhereExpr = Union[
     ColCompareWhere,
     LikeWhere,
     InWhere,
+    CompareSubqueryWhere,
+    InSubqueryWhere,
     BetweenWhere,
     IsNullWhere,
     IsNotNullWhere,
@@ -262,6 +294,7 @@ WhereExpr = Union[
     BoolAnd,
     BoolOr,
     AggCompareWhere,
+    AggCompareSubqueryWhere,
 ]
 
 # WHERE shapes the planner / executor understand.
@@ -371,6 +404,12 @@ class _Cursor:
         if self.at_end():
             return None
         return self.tokens[self.i]
+
+    def peek_ahead(self, n: int) -> Optional[Token]:
+        j = self.i + n
+        if j >= len(self.tokens):
+            return None
+        return self.tokens[j]
 
     def next(self) -> Token:
         if self.at_end():
@@ -710,6 +749,9 @@ def _parse_select(cur: _Cursor) -> Select:
                 select_items = items
         elif len(aggs) > 1 and not plain:
             select_items = items
+        elif any(it.subquery is not None for it in items):
+            # Scalar subquery in the SELECT list — keep SelectItem form.
+            select_items = items
         else:
             select_list = [(it.column or "", it.alias) for it in plain]
 
@@ -891,13 +933,43 @@ def _parse_one_select_item(cur: _Cursor) -> SelectItem:
         alias = _parse_optional_alias(cur)
         return SelectItem(aggregate=agg, alias=alias)
 
+    if _peek_subquery(cur):
+        sub = _parse_subquery(cur)
+        alias = _parse_optional_alias(cur)
+        return SelectItem(subquery=sub, alias=alias)
+
     if nxt is None or nxt.kind != "IDENT":
         raise SQLSyntaxError(
-            "SELECT needs * , an aggregate, or a column list"
+            "SELECT needs * , an aggregate, a subquery, or a column list"
         )
     col = _parse_column_ref(cur)
     alias = _parse_optional_alias(cur)
     return SelectItem(column=col, alias=alias)
+
+
+def _peek_subquery(cur: _Cursor) -> bool:
+    """True when the next tokens are ( SELECT ... )."""
+    nxt = cur.peek()
+    if nxt is None or nxt.kind != "LPAREN":
+        return False
+    nxt2 = cur.peek_ahead(1)
+    return (
+        nxt2 is not None
+        and nxt2.kind == "KEYWORD"
+        and nxt2.value == "SELECT"
+    )
+
+
+def _parse_subquery(cur: _Cursor) -> Select:
+    """Parse a parenthesized SELECT used as a subquery."""
+    cur.expect("LPAREN")
+    stmt = _parse_select(cur)
+    cur.expect("RPAREN")
+    if stmt.joins:
+        raise SQLSyntaxError(
+            "JOINs inside subqueries are not supported yet"
+        )
+    return stmt
 
 
 def _parse_optional_alias(cur: _Cursor) -> Optional[str]:
@@ -999,6 +1071,11 @@ def _parse_having_not_expr(cur: _Cursor) -> WhereExpr:
 def _parse_having_predicate(cur: _Cursor) -> WhereExpr:
     nxt = cur.peek()
     if nxt is not None and nxt.kind == "LPAREN":
+        if _peek_subquery(cur):
+            raise SQLSyntaxError(
+                "Scalar subquery must be on the right-hand side of a "
+                "HAVING comparison"
+            )
         cur.next()
         expr = _parse_having_or_expr(cur)
         cur.expect("RPAREN")
@@ -1011,6 +1088,10 @@ def _parse_having_predicate(cur: _Cursor) -> WhereExpr:
         assert isinstance(op, str)
         if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
             raise SQLSyntaxError(f"Unsupported HAVING operator {op!r}")
+        if _peek_subquery(cur):
+            return AggCompareSubqueryWhere(
+                aggregate=agg, op=op, subquery=_parse_subquery(cur)
+            )
         value = _parse_literal(cur)
         return AggCompareWhere(aggregate=agg, op=op, value=value)
 
@@ -1028,12 +1109,29 @@ def _parse_having_predicate(cur: _Cursor) -> WhereExpr:
         cur.expect_keyword("NULL")
         return IsNullWhere(column=col)
 
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "IN":
+        return _parse_in(cur, col)
+    if (
+        nxt is not None
+        and nxt.kind == "KEYWORD"
+        and nxt.value == "NOT"
+        and cur.peek_ahead(1) is not None
+        and cur.peek_ahead(1).kind == "KEYWORD"
+        and cur.peek_ahead(1).value == "IN"
+    ):
+        cur.expect_keyword("NOT")
+        return _parse_in(cur, col, negated=True)
+
     op_tok = cur.expect("OP")
     op = op_tok.value
     assert isinstance(op, str)
     if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
         raise SQLSyntaxError(f"Unsupported HAVING operator {op!r}")
-    # Literal or another column (rare in HAVING, allowed for symmetry).
+    # Subquery, literal, or another column.
+    if _peek_subquery(cur):
+        return CompareSubqueryWhere(
+            column=col, op=op, subquery=_parse_subquery(cur)
+        )
     peek = cur.peek()
     if peek is not None and peek.kind == "IDENT":
         right = _parse_column_ref(cur)
@@ -1185,6 +1283,11 @@ def _parse_not_expr(cur: _Cursor) -> WhereExpr:
 def _parse_predicate(cur: _Cursor) -> WhereExpr:
     nxt = cur.peek()
     if nxt is not None and nxt.kind == "LPAREN":
+        if _peek_subquery(cur):
+            raise SQLSyntaxError(
+                "Scalar subquery must be on the right-hand side of a "
+                "comparison (e.g. col = (SELECT ...))"
+            )
         cur.next()
         expr = _parse_or_expr(cur)
         cur.expect("RPAREN")
@@ -1204,6 +1307,16 @@ def _parse_predicate(cur: _Cursor) -> WhereExpr:
         return IsNullWhere(column=col)
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "IN":
         return _parse_in(cur, col)
+    if (
+        nxt is not None
+        and nxt.kind == "KEYWORD"
+        and nxt.value == "NOT"
+        and cur.peek_ahead(1) is not None
+        and cur.peek_ahead(1).kind == "KEYWORD"
+        and cur.peek_ahead(1).value == "IN"
+    ):
+        cur.expect_keyword("NOT")
+        return _parse_in(cur, col, negated=True)
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "BETWEEN":
         return _parse_between(cur, col)
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "LIKE":
@@ -1215,7 +1328,12 @@ def _parse_predicate(cur: _Cursor) -> WhereExpr:
     if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
         raise SQLSyntaxError(f"Unsupported WHERE operator {op!r}")
 
-    # Right-hand side may be a column (JOIN ON / cross-table) or a literal.
+    # Right-hand side: scalar subquery, column, or literal.
+    if _peek_subquery(cur):
+        return CompareSubqueryWhere(
+            column=col, op=op, subquery=_parse_subquery(cur)
+        )
+
     peek = cur.peek()
     if peek is not None and peek.kind == "IDENT":
         right = _parse_column_ref(cur)
@@ -1227,9 +1345,30 @@ def _parse_predicate(cur: _Cursor) -> WhereExpr:
     return CompareWhere(column=col, op=op, value=value)
 
 
-def _parse_in(cur: _Cursor, col: str) -> InWhere:
+def _parse_in(
+    cur: _Cursor, col: str, *, negated: bool = False
+) -> Union[InWhere, InSubqueryWhere]:
     cur.expect_keyword("IN")
     cur.expect("LPAREN")
+    # IN (SELECT ...) / NOT IN (SELECT ...)
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "SELECT":
+        stmt = _parse_select(cur)
+        cur.expect("RPAREN")
+        if stmt.joins:
+            raise SQLSyntaxError(
+                "JOINs inside subqueries are not supported yet"
+            )
+        return InSubqueryWhere(
+            column=col, subquery=stmt, negated=negated
+        )
+
+    if negated:
+        raise SQLSyntaxError(
+            "NOT IN currently requires a subquery: "
+            "NOT IN (SELECT ...); use NOT (col IN (...)) for literal lists"
+        )
+
     values: list[LiteralValue] = []
     while True:
         values.append(_parse_literal(cur))
@@ -1380,6 +1519,17 @@ def format_where_expr(expr: Optional[WhereExpr]) -> str:
     if isinstance(expr, InWhere):
         inner = ", ".join(_format_lit(v) for v in expr.values)
         return f"{expr.column} IN ({inner})"
+    if isinstance(expr, CompareSubqueryWhere):
+        return (
+            f"{expr.column} {expr.op} "
+            f"(SELECT ... FROM {expr.subquery.table})"
+        )
+    if isinstance(expr, InSubqueryWhere):
+        kw = "NOT IN" if expr.negated else "IN"
+        return (
+            f"{expr.column} {kw} "
+            f"(SELECT ... FROM {expr.subquery.table})"
+        )
     if isinstance(expr, BetweenWhere):
         return (
             f"{expr.column} BETWEEN {_format_lit(expr.low)} "
@@ -1408,6 +1558,11 @@ def format_where_expr(expr: Optional[WhereExpr]) -> str:
         return (
             f"{aggregate_label(expr.aggregate)} {expr.op} "
             f"{_format_lit(expr.value)}"
+        )
+    if isinstance(expr, AggCompareSubqueryWhere):
+        return (
+            f"{aggregate_label(expr.aggregate)} {expr.op} "
+            f"(SELECT ... FROM {expr.subquery.table})"
         )
     return str(expr)
 
