@@ -209,12 +209,17 @@ returns the full structure if you want to inspect it another way.
 
 ### Theme and layout
 
-Colors live in `:root` CSS variables at the top of `index.html` (lavender→blue
-page gradient, indigo accent, white rounded cards with soft shadow, amber
-internal nodes / mint leaves, soft red/green status text). All content sits
-in a centered `.page` shell (`max-width: 1100px`, `margin: 0 auto`, 16px side
-padding) so the UI stays middle-aligned on wide screens and full-width on
-phones. No CDN — still one offline HTML/CSS/JS file.
+Every color is a CSS variable (`--page-bg-start`, `--card-bg`, `--text`,
+`--accent`, node fills/borders, `--success` / `--error`, and so on). Five
+`[data-theme="…"]` blocks redefine those variables: **Lavender** (default
+look), **Ocean**, **Sunset**, **Forest**, and **Midnight** (dark). A small
+Theme dropdown in the header sets `data-theme` on `<html>`; cards and buttons
+transition colors in 0.2s. The choice is stored in `localStorage` (try/catch
+so blocked storage still works); with no saved choice, `prefers-color-scheme`
+picks Midnight or Lavender. Tree strokes and arrow tips also use variables,
+so switching themes recolors the drawing without redrawing. Layout stays a
+centered `.page` shell (`max-width: 1100px`, `margin: 0 auto`, 16px side
+padding). No CDN — still one offline HTML/CSS/JS file.
 
 ### Responsive layout
 

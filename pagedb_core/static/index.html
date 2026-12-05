@@ -4,27 +4,150 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>pagedb</title>
+  <script>
+    (function () {
+      var theme = null;
+      try {
+        theme = localStorage.getItem("pagedb-theme");
+      } catch (e) {}
+      if (!theme) {
+        try {
+          theme = window.matchMedia("(prefers-color-scheme: dark)").matches
+            ? "midnight"
+            : "lavender";
+        } catch (e) {
+          theme = "lavender";
+        }
+      }
+      document.documentElement.setAttribute("data-theme", theme);
+    })();
+  </script>
   <style>
-    :root {
-      --bg-start: #ebe4f7;
-      --bg-end: #dce9f8;
-      --ink: #1a1d2e;
-      --muted: #5a6178;
-      --line: #d5d9e6;
-      --panel: #ffffff;
-      --shadow: 0 4px 18px rgba(40, 48, 80, 0.08);
+    :root,
+    [data-theme="lavender"] {
+      --page-bg-start: #ebe4f7;
+      --page-bg-end: #dce9f8;
+      --card-bg: #ffffff;
+      --text: #1a1d2e;
+      --muted-text: #5a6178;
       --accent: #4f46e5;
       --accent-hover: #4338ca;
       --accent-soft: #e8e7fc;
-      --error: #b42318;
-      --success: #067647;
-      --leaf: #d8f3ea;
-      --leaf-stroke: #5b9e8a;
-      --internal: #fdecc8;
-      --internal-stroke: #c4923a;
+      --border: #d5d9e6;
+      --shadow: 0 4px 18px rgba(40, 48, 80, 0.08);
+      --internal-fill: #fdecc8;
+      --internal-border: #c4923a;
+      --leaf-fill: #d8f3ea;
+      --leaf-border: #5b9e8a;
       --connector: #94a3b8;
-      --node-ink: #1a1d2e;
+      --leaf-link: #4f46e5;
+      --success: #067647;
+      --error: #b42318;
+      --button-text: #ffffff;
+      --input-bg: #fafbff;
+      --tree-bg: #f5f7fc;
+      --tree-grid: rgba(79, 70, 229, 0.04);
       --mono: Consolas, "Courier New", monospace;
+    }
+
+    [data-theme="ocean"] {
+      --page-bg-start: #e0f2fe;
+      --page-bg-end: #ccfbf1;
+      --card-bg: #ffffff;
+      --text: #0f172a;
+      --muted-text: #475569;
+      --accent: #0d9488;
+      --accent-hover: #0f766e;
+      --accent-soft: #ccfbf1;
+      --border: #c5d4e0;
+      --shadow: 0 4px 18px rgba(15, 80, 100, 0.1);
+      --internal-fill: #dbeafe;
+      --internal-border: #2563eb;
+      --leaf-fill: #ccfbf1;
+      --leaf-border: #0f766e;
+      --connector: #64748b;
+      --leaf-link: #0284c7;
+      --success: #047857;
+      --error: #b91c1c;
+      --button-text: #ffffff;
+      --input-bg: #f0f9ff;
+      --tree-bg: #f0f9ff;
+      --tree-grid: rgba(13, 148, 136, 0.07);
+    }
+
+    [data-theme="sunset"] {
+      --page-bg-start: #ffe8d6;
+      --page-bg-end: #f5d0fe;
+      --card-bg: #fffbf7;
+      --text: #2a1a14;
+      --muted-text: #7a5a4e;
+      --accent: #ea580c;
+      --accent-hover: #c2410c;
+      --accent-soft: #ffedd5;
+      --border: #f0d4c4;
+      --shadow: 0 4px 18px rgba(120, 50, 40, 0.1);
+      --internal-fill: #fce7f3;
+      --internal-border: #db2777;
+      --leaf-fill: #ffedd5;
+      --leaf-border: #ea580c;
+      --connector: #a78b9a;
+      --leaf-link: #c026d3;
+      --success: #15803d;
+      --error: #b91c1c;
+      --button-text: #ffffff;
+      --input-bg: #fff7ed;
+      --tree-bg: #fff7ed;
+      --tree-grid: rgba(234, 88, 12, 0.07);
+    }
+
+    [data-theme="forest"] {
+      --page-bg-start: #e8f0e4;
+      --page-bg-end: #dfe8d5;
+      --card-bg: #fafaf5;
+      --text: #1c2418;
+      --muted-text: #5a6554;
+      --accent: #3f6212;
+      --accent-hover: #365314;
+      --accent-soft: #ecfccb;
+      --border: #c9d2be;
+      --shadow: 0 4px 18px rgba(40, 60, 30, 0.1);
+      --internal-fill: #f5e6d3;
+      --internal-border: #a16207;
+      --leaf-fill: #d9f0d4;
+      --leaf-border: #4d7c0f;
+      --connector: #78866f;
+      --leaf-link: #15803d;
+      --success: #166534;
+      --error: #991b1b;
+      --button-text: #ffffff;
+      --input-bg: #f4f7ef;
+      --tree-bg: #f2f6ec;
+      --tree-grid: rgba(63, 98, 18, 0.07);
+    }
+
+    [data-theme="midnight"] {
+      --page-bg-start: #0b1220;
+      --page-bg-end: #111827;
+      --card-bg: #1a2332;
+      --text: #e8eef8;
+      --muted-text: #9aa8bc;
+      --accent: #38bdf8;
+      --accent-hover: #7dd3fc;
+      --accent-soft: #243044;
+      --border: #2d3a4f;
+      --shadow: 0 4px 24px rgba(0, 0, 0, 0.45), 0 0 18px rgba(56, 189, 248, 0.12);
+      --internal-fill: #3d3420;
+      --internal-border: #e0b35a;
+      --leaf-fill: #1a3d36;
+      --leaf-border: #34d399;
+      --connector: #6b7c93;
+      --leaf-link: #38bdf8;
+      --success: #34d399;
+      --error: #f87171;
+      --button-text: #0b1220;
+      --input-bg: #121a27;
+      --tree-bg: #0f1724;
+      --tree-grid: rgba(56, 189, 248, 0.07);
     }
 
     * { box-sizing: border-box; }
@@ -36,8 +159,8 @@
     body {
       margin: 0;
       font-family: "Segoe UI", "Helvetica Neue", sans-serif;
-      color: var(--ink);
-      background: linear-gradient(165deg, var(--bg-start) 0%, var(--bg-end) 100%);
+      color: var(--text);
+      background: linear-gradient(165deg, var(--page-bg-start) 0%, var(--page-bg-end) 100%);
       min-height: 100vh;
       overflow-x: hidden;
     }
@@ -50,6 +173,18 @@
 
     header {
       padding: 1.5rem 0 0.75rem;
+    }
+
+    .header-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.75rem 1rem;
+    }
+
+    .header-copy {
+      flex: 1 1 220px;
       text-align: center;
     }
 
@@ -63,8 +198,22 @@
 
     header p {
       margin: 0.35rem 0 0;
-      color: var(--muted);
+      color: var(--muted-text);
       font-size: 0.95rem;
+    }
+
+    .theme-picker {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      flex: 0 0 auto;
+      margin-left: auto;
+    }
+
+    .theme-picker label {
+      color: var(--muted-text);
+      font-size: 0.85rem;
+      white-space: nowrap;
     }
 
     main {
@@ -76,12 +225,14 @@
     }
 
     section {
-      background: var(--panel);
-      border: 1px solid var(--line);
+      background: var(--card-bg);
+      border: 1px solid var(--border);
       border-radius: 12px;
       box-shadow: var(--shadow);
       padding: 1rem;
       min-width: 0;
+      transition: background-color 0.2s ease, border-color 0.2s ease,
+        color 0.2s ease, box-shadow 0.2s ease;
     }
 
     section h2 {
@@ -100,10 +251,10 @@
       font-family: var(--mono);
       font-size: 0.95rem;
       padding: 0.75rem;
-      border: 1px solid var(--line);
+      border: 1px solid var(--border);
       border-radius: 8px;
-      background: #fafbff;
-      color: var(--ink);
+      background: var(--input-bg);
+      color: var(--text);
     }
 
     .actions {
@@ -116,20 +267,22 @@
 
     button {
       background: var(--accent);
-      color: #fff;
+      color: var(--button-text);
       border: none;
       border-radius: 8px;
       padding: 0.55rem 1.1rem;
       font-size: 0.95rem;
       cursor: pointer;
       min-height: 40px;
+      transition: background-color 0.2s ease, border-color 0.2s ease,
+        color 0.2s ease, box-shadow 0.2s ease, filter 0.2s ease;
     }
 
     button:hover { background: var(--accent-hover); }
     button:active { background: var(--accent-hover); filter: brightness(0.95); }
 
     .hint {
-      color: var(--muted);
+      color: var(--muted-text);
       font-size: 0.85rem;
     }
 
@@ -161,16 +314,17 @@
 
     table.results th,
     table.results td {
-      border: 1px solid var(--line);
+      border: 1px solid var(--border);
       padding: 0.4rem 0.6rem;
       text-align: left;
       white-space: nowrap;
+      color: var(--text);
     }
 
     table.results th {
       background: var(--accent-soft);
       font-weight: 600;
-      color: var(--ink);
+      color: var(--text);
     }
 
     .tree-controls {
@@ -183,14 +337,16 @@
 
     .tree-controls label {
       flex: 0 0 auto;
+      color: var(--text);
     }
 
     select {
       font-size: 0.95rem;
       padding: 0.35rem 0.5rem;
-      border: 1px solid var(--line);
+      border: 1px solid var(--border);
       border-radius: 8px;
-      background: #fff;
+      background: var(--input-bg);
+      color: var(--text);
       min-height: 40px;
       max-width: 100%;
     }
@@ -208,22 +364,22 @@
       overflow-y: auto;
       -webkit-overflow-scrolling: touch;
       max-width: 100%;
-      border: 1px dashed var(--line);
+      border: 1px dashed var(--border);
       border-radius: 8px;
       background:
         repeating-linear-gradient(
           0deg,
           transparent,
           transparent 19px,
-          rgba(79, 70, 229, 0.04) 20px
+          var(--tree-grid) 20px
         ),
         repeating-linear-gradient(
           90deg,
           transparent,
           transparent 19px,
-          rgba(79, 70, 229, 0.04) 20px
+          var(--tree-grid) 20px
         ),
-        #f5f7fc;
+        var(--tree-bg);
       min-height: 220px;
     }
 
@@ -254,13 +410,13 @@
     }
 
     #tree-svg .leaf-link {
-      stroke: var(--accent);
+      stroke: var(--leaf-link);
       stroke-dasharray: 4 3;
       marker-end: url(#arrowhead);
     }
 
     #tree-svg #arrowhead polygon {
-      fill: var(--accent);
+      fill: var(--leaf-link);
     }
 
     .tree-node {
@@ -275,27 +431,27 @@
       border-radius: 8px;
       line-height: 1.25;
       box-sizing: border-box;
-      color: var(--node-ink);
+      color: var(--text);
     }
 
     .tree-node.leaf {
-      background: var(--leaf);
-      border: 1.25px solid var(--leaf-stroke);
+      background: var(--leaf-fill);
+      border: 1.25px solid var(--leaf-border);
     }
 
     .tree-node.internal {
-      background: var(--internal);
-      border: 1.25px solid var(--internal-stroke);
+      background: var(--internal-fill);
+      border: 1.25px solid var(--internal-border);
     }
 
     .tree-node .page-label {
       font-size: 10px;
-      color: var(--muted);
+      color: var(--muted-text);
     }
 
     .tree-node .keys-label {
       font-size: 11px;
-      color: var(--node-ink);
+      color: var(--text);
     }
 
     /* Wide: Messages | Results side by side; SQL and tree span both. */
@@ -311,8 +467,22 @@
 <body>
   <div class="page">
   <header>
-    <h1>pagedb</h1>
-    <p>Educational database engine — SQL plus a live B+ tree view.</p>
+    <div class="header-bar">
+      <div class="header-copy">
+        <h1>pagedb</h1>
+        <p>Educational database engine — SQL plus a live B+ tree view.</p>
+      </div>
+      <div class="theme-picker">
+        <label for="theme-select">Theme</label>
+        <select id="theme-select" aria-label="Theme">
+          <option value="lavender">Lavender</option>
+          <option value="ocean">Ocean</option>
+          <option value="sunset">Sunset</option>
+          <option value="forest">Forest</option>
+          <option value="midnight">Midnight</option>
+        </select>
+      </div>
+    </div>
   </header>
 
   <main>
@@ -367,6 +537,7 @@
       var H_GAP = 24;
       var V_GAP = 70;
       var PAD = 24;
+      var THEME_KEY = "pagedb-theme";
 
       var sqlBox = document.getElementById("sql");
       var runBtn = document.getElementById("run-btn");
@@ -377,6 +548,42 @@
       var treeNote = document.getElementById("tree-note");
       var treeCanvas = document.getElementById("tree-canvas");
       var treeSvg = document.getElementById("tree-svg");
+      var themeSelect = document.getElementById("theme-select");
+
+      function applyTheme(theme, persist) {
+        document.documentElement.setAttribute("data-theme", theme);
+        if (themeSelect) {
+          themeSelect.value = theme;
+        }
+        if (persist) {
+          try {
+            localStorage.setItem(THEME_KEY, theme);
+          } catch (e) {}
+        }
+      }
+
+      function initTheme() {
+        var saved = null;
+        try {
+          saved = localStorage.getItem(THEME_KEY);
+        } catch (e) {}
+        var theme = saved;
+        if (!theme) {
+          try {
+            theme = window.matchMedia("(prefers-color-scheme: dark)").matches
+              ? "midnight"
+              : "lavender";
+          } catch (e) {
+            theme = "lavender";
+          }
+        }
+        applyTheme(theme, false);
+      }
+
+      initTheme();
+      themeSelect.addEventListener("change", function () {
+        applyTheme(themeSelect.value, true);
+      });
 
       function setMessage(text, isError) {
         messages.textContent = text || "";
@@ -577,7 +784,7 @@
         treeCanvas.style.width = canvasW + "px";
         treeCanvas.style.height = canvasH + "px";
 
-        // Arrow marker for leaf links.
+        // Arrow marker for leaf links (fill comes from CSS --leaf-link).
         var defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
         var marker = document.createElementNS("http://www.w3.org/2000/svg", "marker");
         marker.setAttribute("id", "arrowhead");
@@ -588,7 +795,6 @@
         marker.setAttribute("orient", "auto");
         var tip = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
         tip.setAttribute("points", "0 0, 8 3, 0 6");
-        tip.setAttribute("fill", "#4f46e5");
         marker.appendChild(tip);
         defs.appendChild(marker);
         treeSvg.appendChild(defs);
