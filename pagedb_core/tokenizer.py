@@ -65,6 +65,11 @@ KEYWORDS = {
     "COUNT",
     "MIN",
     "MAX",
+    "SUM",
+    "AVG",
+    "DISTINCT",
+    "GROUP",
+    "HAVING",
 }
 
 

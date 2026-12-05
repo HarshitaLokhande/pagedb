@@ -20,9 +20,11 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
   `IS NULL` / `IS NOT NULL` and SQL-style unknown comparisons
 - **Constraints** — `NOT NULL`, `DEFAULT <literal>`, `UNIQUE` (auto
   secondary index `uq_table_column`); PK is implicitly NOT NULL + unique
-- **SELECT extras** — column lists and `AS` aliases, `ORDER BY` (ASC/DESC,
-  NULLs first for ASC), `LIMIT`, aggregates (`COUNT(*)` / `COUNT(col)`,
-  `MIN`, `MAX`; `COUNT(col)` / `MIN` / `MAX` ignore NULL)
+- **SELECT extras** — column lists and `AS` aliases, `DISTINCT`,
+  `ORDER BY` (ASC/DESC, NULLs first for ASC; aliases and aggregate
+  expressions), `LIMIT`, `GROUP BY` / `HAVING`, aggregates
+  (`COUNT(*)` / `COUNT(col)` / `COUNT(DISTINCT col)`, `MIN`, `MAX`,
+  `SUM`, `AVG`; column aggregates ignore NULL; empty `SUM`/`AVG` → NULL)
 - **INSERT extras** — optional column list (reorder / omit with DEFAULT
   or NULL), multi-row `VALUES` (atomic: all rows or none, including in
   autocommit)
@@ -85,8 +87,8 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 |-------|------|
 | **CLI** | Interactive SQL shell |
 | **Web UI** | Single-page Flask UI: run SQL, show results / EXPLAIN, draw the B+ tree as SVG, theme picker |
-| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `DROP TABLE` / `ALTER TABLE ADD COLUMN` / `CREATE INDEX` / `DROP INDEX` / `INSERT` (column list / defaults / multi-row) / `SELECT` (columns / aliases / `ORDER BY` / `LIMIT` / aggregates) / `DELETE` / `UPDATE` / full `WHERE` (incl. NULL) / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
-| **Planner** | Rule-based access path (PK / index when a top-level AND allows it); powers `EXPLAIN` and the executor |
+| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `DROP TABLE` / `ALTER TABLE ADD COLUMN` / `CREATE INDEX` / `DROP INDEX` / `INSERT` (column list / defaults / multi-row) / `SELECT` (columns / aliases / `DISTINCT` / `ORDER BY` / `LIMIT` / `GROUP BY` / `HAVING` / aggregates) / `DELETE` / `UPDATE` / full `WHERE` (incl. NULL) / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Planner** | Rule-based access path (PK / index when a top-level AND allows it); `EXPLAIN` shows GROUP (hash aggregate), SORT / no sort, Distinct, Having; same plan object drives the executor |
 | **Secondary indexes** | Hash+PK packed keys in a separate B+ tree per indexed column; equality `INDEX_LOOKUP` with collision re-check (PK must fit in 31 bits) |
 | **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge |
 | **Pager** | Fixed-size pages, cache, allocate; shared free-list reuse; defers main-file writes inside a transaction |
@@ -213,11 +215,11 @@ python -m pytest -m "not slow"
 python -m pytest
 ```
 
-**354** tests in total; **15** are marked `@pytest.mark.slow`
+**380** tests in total; **16** are marked `@pytest.mark.slow`
 (randomized B+ tree stress, free-page reuse under load, large
-index-vs-scan comparisons, NULL-aware reference checks), so the quick
-suite runs **339**. That quick suite is what you want for day-to-day
-checks.
+index-vs-scan comparisons, NULL-aware reference checks, result-shaping
+group/distinct checks), so the quick suite runs **364**. That quick
+suite is what you want for day-to-day checks.
 
 What the suite covers:
 
@@ -301,9 +303,10 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 ## Limitations
 
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
-- **No JOINs, GROUP BY, SUM/AVG, or nested queries** — the SQL surface is
-  intentionally small (`COUNT(*)` / `COUNT(col)` / `MIN` / `MAX` only for
-  aggregates).
+- **No JOINs or nested queries** — the SQL surface is intentionally small.
+  Aggregates and grouping are supported (`COUNT` / `COUNT(DISTINCT)` /
+  `MIN` / `MAX` / `SUM` / `AVG`, `GROUP BY`, `HAVING`, `DISTINCT`), but
+  not window functions, `CUBE`/`ROLLUP`, or multi-column `ORDER BY`.
 - **Rule-based planner only** — no cost model. Top-level `AND` can still
   pick `PK_POINT_LOOKUP` / `PK_RANGE_SCAN` / `INDEX_LOOKUP`; `OR` / `NOT`
   at the top force a full scan with the whole predicate as a filter. The

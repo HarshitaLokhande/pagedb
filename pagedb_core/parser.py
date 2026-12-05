@@ -9,10 +9,13 @@ Supported shapes (keywords already uppercased by the tokenizer):
     DROP INDEX name
     ALTER TABLE name ADD COLUMN col TYPE [constraints]
     INSERT INTO name [(col, ...)] VALUES (v1, ...), (v2, ...), ...
-    SELECT * | col [AS alias], ... FROM name
+    SELECT [DISTINCT] * | col [AS alias], ... FROM name
     SELECT * FROM name WHERE <expr>
-    SELECT COUNT(*) / COUNT(col) / MIN(col) / MAX(col) FROM name [WHERE ...]
-    SELECT ... [WHERE ...] [ORDER BY col [ASC|DESC]] [LIMIT n]
+    SELECT COUNT(*) / COUNT([DISTINCT] col) / MIN / MAX / SUM / AVG
+        FROM name [WHERE ...]
+    SELECT ... [WHERE ...]
+        [GROUP BY col, ...] [HAVING ...]
+        [ORDER BY col|alias|agg [ASC|DESC]] [LIMIT n]
     DELETE FROM name WHERE ...
     UPDATE name SET col = value [, ...] WHERE ...
     EXPLAIN <SELECT | UPDATE | DELETE statement>
@@ -183,10 +186,12 @@ class BoolOr:
 
 @dataclass
 class OrderBy:
-    """ORDER BY column [ASC|DESC] — direction is always 'ASC' or 'DESC'."""
+    """ORDER BY column/alias/agg [ASC|DESC] — direction is always ASC|DESC."""
 
     column: str
     direction: str  # "ASC" | "DESC"
+    # When set, ORDER BY used an aggregate expression (column is its label).
+    aggregate: Optional["Aggregate"] = None
 
 
 @dataclass
@@ -195,11 +200,30 @@ class Aggregate:
     One aggregate in the SELECT list.
 
     COUNT(*) uses column=None.
-    COUNT(col) / MIN / MAX use column=<col name>.
+    COUNT(col) / COUNT(DISTINCT col) / MIN / MAX / SUM / AVG use a column.
     """
 
-    func: str  # "COUNT" | "MIN" | "MAX"
+    func: str  # "COUNT" | "MIN" | "MAX" | "SUM" | "AVG"
     column: Optional[str]
+    distinct: bool = False
+
+
+@dataclass
+class SelectItem:
+    """One SELECT projection: a plain column or an aggregate (optional alias)."""
+
+    column: Optional[str] = None
+    aggregate: Optional[Aggregate] = None
+    alias: Optional[str] = None
+
+
+@dataclass
+class AggCompareWhere:
+    """HAVING predicate: aggregate <op> literal."""
+
+    aggregate: Aggregate
+    op: str  # = != <> < <= > >=
+    value: LiteralValue
 
 
 # Full WHERE tree (includes legacy EqualWhere / RangeWhere / AndWhere).
@@ -216,10 +240,13 @@ WhereExpr = Union[
     NotWhere,
     BoolAnd,
     BoolOr,
+    AggCompareWhere,
 ]
 
 # WHERE shapes the planner / executor understand.
 WhereClause = WhereExpr
+
+_AGG_FUNCS = frozenset({"COUNT", "MIN", "MAX", "SUM", "AVG"})
 
 
 @dataclass
@@ -228,8 +255,14 @@ class Select:
     where: Optional[WhereClause]
     # None means SELECT *; otherwise [(column, alias_or_None), ...].
     select_list: Optional[list[tuple[str, Optional[str]]]] = None
-    # None means SELECT * / columns; otherwise exactly one aggregate.
+    # None means SELECT * / columns; otherwise exactly one aggregate
+    # (legacy single-aggregate shape without GROUP BY).
     aggregate: Optional[Aggregate] = None
+    # Mixed column + aggregate projections (GROUP BY / multi-agg).
+    select_items: Optional[list[SelectItem]] = None
+    distinct: bool = False
+    group_by: Optional[list[str]] = None
+    having: Optional[WhereExpr] = None
     order_by: Optional[OrderBy] = None
     limit: Optional[int] = None
 
@@ -604,37 +637,56 @@ def _parse_insert(cur: _Cursor) -> Insert:
     )
 
 
+def aggregate_label(agg: Aggregate) -> str:
+    """Human / output label for an aggregate expression."""
+    if agg.func == "COUNT" and agg.column is None:
+        return "COUNT(*)"
+    if agg.func == "COUNT" and agg.distinct:
+        return f"COUNT(DISTINCT {agg.column})"
+    if agg.distinct:
+        return f"{agg.func}(DISTINCT {agg.column})"
+    return f"{agg.func}({agg.column})"
+
+
 def _parse_select(cur: _Cursor) -> Select:
     cur.expect_keyword("SELECT")
 
-    # Projection: SELECT * | aggregate | col [AS alias], ...
+    distinct = False
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "DISTINCT":
+        cur.expect_keyword("DISTINCT")
+        distinct = True
+
     aggregate: Optional[Aggregate] = None
     select_list: Optional[list[tuple[str, Optional[str]]]] = None
+    select_items: Optional[list[SelectItem]] = None
+
     nxt = cur.peek()
-    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value in (
-        "COUNT",
-        "MIN",
-        "MAX",
-    ):
-        aggregate = _parse_aggregate(cur)
-        # Refuse "SELECT COUNT(*), ..." / "SELECT MIN(x), y"
-        extra = cur.peek()
-        if extra is not None and extra.kind == "COMMA":
-            raise SQLSyntaxError(
-                "Cannot mix aggregates with plain columns "
-                "(only one of COUNT(*), MIN(col), or MAX(col))"
-            )
-    elif nxt is not None and nxt.kind == "STAR":
+    if nxt is not None and nxt.kind == "STAR":
         cur.expect("STAR")
-        # Refuse "SELECT *, COUNT(*)" style mixes after the star.
         extra = cur.peek()
         if extra is not None and extra.kind == "COMMA":
             raise SQLSyntaxError(
                 "Cannot mix aggregates with plain columns "
-                "(use SELECT * or a single aggregate)"
+                "(use SELECT * or a projection list)"
             )
     else:
-        select_list = _parse_select_list(cur)
+        items = _parse_select_items(cur)
+        plain = [it for it in items if it.aggregate is None]
+        aggs = [it for it in items if it.aggregate is not None]
+
+        if aggs and plain:
+            # Mixed projection — requires GROUP BY later.
+            select_items = items
+        elif len(aggs) == 1 and not plain:
+            aggregate = aggs[0].aggregate
+            # Keep alias visible via select_items when AS was used.
+            if aggs[0].alias is not None:
+                select_items = items
+        elif len(aggs) > 1 and not plain:
+            select_items = items
+        else:
+            select_list = [(it.column or "", it.alias) for it in plain]
 
     cur.expect_keyword("FROM")
     table = cur.expect("IDENT").value
@@ -644,6 +696,18 @@ def _parse_select(cur: _Cursor) -> Select:
     nxt = cur.peek()
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "WHERE":
         where = _parse_where(cur)
+
+    group_by: Optional[list[str]] = None
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "GROUP":
+        group_by = _parse_group_by(cur)
+
+    having: Optional[WhereExpr] = None
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "HAVING":
+        if group_by is None:
+            raise SQLSyntaxError("HAVING requires GROUP BY")
+        having = _parse_having(cur)
 
     order_by: Optional[OrderBy] = None
     nxt = cur.peek()
@@ -655,8 +719,33 @@ def _parse_select(cur: _Cursor) -> Select:
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "LIMIT":
         limit = _parse_limit(cur)
 
-    # Aggregates return one row; ORDER BY is not meaningful here.
-    if aggregate is not None and order_by is not None:
+    # Mixed columns + aggregates need GROUP BY.
+    if select_items is not None:
+        has_plain = any(it.aggregate is None for it in select_items)
+        has_agg = any(it.aggregate is not None for it in select_items)
+        if has_plain and has_agg and group_by is None:
+            raise SQLSyntaxError(
+                "Cannot mix aggregates with plain columns without GROUP BY"
+            )
+
+    # Single global aggregate (one row): ORDER BY is not meaningful.
+    if (
+        aggregate is not None
+        and group_by is None
+        and order_by is not None
+        and (select_items is None or len(select_items) <= 1)
+    ):
+        raise SQLSyntaxError(
+            "ORDER BY cannot be used with aggregates"
+        )
+
+    # Multi-aggregate without GROUP BY is one result row — same rule.
+    if (
+        select_items is not None
+        and group_by is None
+        and order_by is not None
+        and all(it.aggregate is not None for it in select_items)
+    ):
         raise SQLSyntaxError(
             "ORDER BY cannot be used with aggregates"
         )
@@ -666,48 +755,67 @@ def _parse_select(cur: _Cursor) -> Select:
         where=where,
         select_list=select_list,
         aggregate=aggregate,
+        select_items=select_items,
+        distinct=distinct,
+        group_by=group_by,
+        having=having,
         order_by=order_by,
         limit=limit,
     )
 
 
-def _parse_select_list(
-    cur: _Cursor,
-) -> list[tuple[str, Optional[str]]]:
-    """Parse col [AS alias], col2, ... (at least one column)."""
-    items: list[tuple[str, Optional[str]]] = []
+def _parse_select_items(cur: _Cursor) -> list[SelectItem]:
+    """Parse col|agg [AS alias], ... (at least one item)."""
+    items: list[SelectItem] = []
     while True:
-        col_tok = cur.peek()
-        if col_tok is None or col_tok.kind != "IDENT":
-            raise SQLSyntaxError(
-                "SELECT needs * , an aggregate, or a column list"
-            )
-        col = cur.expect("IDENT").value
-        assert isinstance(col, str)
-
-        alias: Optional[str] = None
-        nxt = cur.peek()
-        if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "AS":
-            cur.expect_keyword("AS")
-            alias = cur.expect("IDENT").value
-            assert isinstance(alias, str)
-
-        items.append((col, alias))
-
+        items.append(_parse_one_select_item(cur))
         nxt = cur.peek()
         if nxt is not None and nxt.kind == "COMMA":
             cur.next()
             continue
         break
-
     return items
 
 
+def _parse_one_select_item(cur: _Cursor) -> SelectItem:
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "STAR":
+        raise SQLSyntaxError(
+            "Cannot mix aggregates with plain columns "
+            "(use SELECT * or a projection list)"
+        )
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value in _AGG_FUNCS:
+        agg = _parse_aggregate(cur)
+        alias = _parse_optional_alias(cur)
+        return SelectItem(aggregate=agg, alias=alias)
+
+    if nxt is None or nxt.kind != "IDENT":
+        raise SQLSyntaxError(
+            "SELECT needs * , an aggregate, or a column list"
+        )
+    col = cur.expect("IDENT").value
+    assert isinstance(col, str)
+    alias = _parse_optional_alias(cur)
+    return SelectItem(column=col, alias=alias)
+
+
+def _parse_optional_alias(cur: _Cursor) -> Optional[str]:
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "AS":
+        cur.expect_keyword("AS")
+        alias = cur.expect("IDENT").value
+        assert isinstance(alias, str)
+        return alias
+    return None
+
+
 def _parse_aggregate(cur: _Cursor) -> Aggregate:
-    """Parse COUNT(*) | COUNT(col) | MIN(col) | MAX(col)."""
+    """Parse COUNT(*) | COUNT([DISTINCT] col) | MIN/MAX/SUM/AVG(col)."""
     func_tok = cur.next()
     assert func_tok.kind == "KEYWORD"
     func = func_tok.value
+    if func not in _AGG_FUNCS:
+        raise SQLSyntaxError(f"Unknown aggregate: {func!r}")
     cur.expect("LPAREN")
 
     if func == "COUNT":
@@ -716,21 +824,146 @@ def _parse_aggregate(cur: _Cursor) -> Aggregate:
             cur.expect("STAR")
             cur.expect("RPAREN")
             return Aggregate(func="COUNT", column=None)
+        distinct = False
+        if (
+            nxt is not None
+            and nxt.kind == "KEYWORD"
+            and nxt.value == "DISTINCT"
+        ):
+            cur.expect_keyword("DISTINCT")
+            distinct = True
         col = cur.expect("IDENT").value
         assert isinstance(col, str)
         cur.expect("RPAREN")
-        return Aggregate(func="COUNT", column=col)
+        return Aggregate(func="COUNT", column=col, distinct=distinct)
 
-    # MIN / MAX need a column name.
+    # MIN / MAX / SUM / AVG need a column name (no DISTINCT).
     col = cur.expect("IDENT").value
     assert isinstance(col, str)
     cur.expect("RPAREN")
     return Aggregate(func=func, column=col)
 
 
+def _parse_group_by(cur: _Cursor) -> list[str]:
+    cur.expect_keyword("GROUP")
+    cur.expect_keyword("BY")
+    cols: list[str] = []
+    while True:
+        col = cur.expect("IDENT").value
+        assert isinstance(col, str)
+        cols.append(col)
+        nxt = cur.peek()
+        if nxt is not None and nxt.kind == "COMMA":
+            cur.next()
+            continue
+        break
+    if not cols:
+        raise SQLSyntaxError("GROUP BY needs at least one column")
+    return cols
+
+
+def _parse_having(cur: _Cursor) -> WhereExpr:
+    cur.expect_keyword("HAVING")
+    return _parse_having_or_expr(cur)
+
+
+def _parse_having_or_expr(cur: _Cursor) -> WhereExpr:
+    left = _parse_having_and_expr(cur)
+    while True:
+        nxt = cur.peek()
+        if nxt is None or nxt.kind != "KEYWORD" or nxt.value != "OR":
+            break
+        cur.expect_keyword("OR")
+        right = _parse_having_and_expr(cur)
+        left = BoolOr(left=left, right=right)
+    return left
+
+
+def _parse_having_and_expr(cur: _Cursor) -> WhereExpr:
+    left = _parse_having_not_expr(cur)
+    while True:
+        nxt = cur.peek()
+        if nxt is None or nxt.kind != "KEYWORD" or nxt.value != "AND":
+            break
+        cur.expect_keyword("AND")
+        right = _parse_having_not_expr(cur)
+        left = BoolAnd(left=left, right=right)
+    return left
+
+
+def _parse_having_not_expr(cur: _Cursor) -> WhereExpr:
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "NOT":
+        cur.expect_keyword("NOT")
+        return NotWhere(expr=_parse_having_not_expr(cur))
+    return _parse_having_predicate(cur)
+
+
+def _parse_having_predicate(cur: _Cursor) -> WhereExpr:
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "LPAREN":
+        cur.next()
+        expr = _parse_having_or_expr(cur)
+        cur.expect("RPAREN")
+        return expr
+
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value in _AGG_FUNCS:
+        agg = _parse_aggregate(cur)
+        op_tok = cur.expect("OP")
+        op = op_tok.value
+        assert isinstance(op, str)
+        if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
+            raise SQLSyntaxError(f"Unsupported HAVING operator {op!r}")
+        value = _parse_literal(cur)
+        return AggCompareWhere(aggregate=agg, op=op, value=value)
+
+    # Group-key / alias comparison (same shapes as WHERE on a column).
+    col = cur.expect("IDENT").value
+    assert isinstance(col, str)
+
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "IS":
+        cur.expect_keyword("IS")
+        nxt2 = cur.peek()
+        if nxt2 is not None and nxt2.kind == "KEYWORD" and nxt2.value == "NOT":
+            cur.expect_keyword("NOT")
+            cur.expect_keyword("NULL")
+            return IsNotNullWhere(column=col)
+        cur.expect_keyword("NULL")
+        return IsNullWhere(column=col)
+
+    op_tok = cur.expect("OP")
+    op = op_tok.value
+    assert isinstance(op, str)
+    if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
+        raise SQLSyntaxError(f"Unsupported HAVING operator {op!r}")
+    value = _parse_literal(cur)
+    if op == "=":
+        return EqualWhere(column=col, value=value)
+    return CompareWhere(column=col, op=op, value=value)
+
+
 def _parse_order_by(cur: _Cursor) -> OrderBy:
     cur.expect_keyword("ORDER")
     cur.expect_keyword("BY")
+
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value in _AGG_FUNCS:
+        agg = _parse_aggregate(cur)
+        direction = "ASC"
+        nxt = cur.peek()
+        if nxt is not None and nxt.kind == "KEYWORD" and nxt.value in (
+            "ASC",
+            "DESC",
+        ):
+            direction = cur.next().value
+            assert isinstance(direction, str)
+        return OrderBy(
+            column=aggregate_label(agg),
+            direction=direction,
+            aggregate=agg,
+        )
+
     col = cur.expect("IDENT").value
     assert isinstance(col, str)
 
@@ -1062,6 +1295,11 @@ def format_where_expr(expr: Optional[WhereExpr]) -> str:
         return (
             f"{_fmt_child(expr.left, or_parent=True)} OR "
             f"{_fmt_child(expr.right, or_parent=True)}"
+        )
+    if isinstance(expr, AggCompareWhere):
+        return (
+            f"{aggregate_label(expr.aggregate)} {expr.op} "
+            f"{_format_lit(expr.value)}"
         )
     return str(expr)
 

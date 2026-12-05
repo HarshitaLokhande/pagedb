@@ -34,6 +34,8 @@ from pagedb_core.indexutil import (
     pk_from_index_key,
 )
 from pagedb_core.parser import (
+    Aggregate,
+    AggCompareWhere,
     AlterTableAddColumn,
     AndWhere,
     Begin,
@@ -59,9 +61,11 @@ from pagedb_core.parser import (
     RangeWhere,
     Rollback,
     Select,
+    SelectItem,
     Statement,
     Update,
     WhereExpr,
+    aggregate_label,
 )
 from pagedb_core.planner import (
     FULL_TABLE_SCAN,
@@ -561,6 +565,16 @@ def _exec_insert(
     }
 
 
+def _uses_hash_aggregate(plan: Plan) -> bool:
+    if plan.group_by is not None:
+        return True
+    if plan.select_items is None:
+        return False
+    aggs = [it for it in plan.select_items if it.aggregate is not None]
+    plains = [it for it in plan.select_items if it.aggregate is None]
+    return len(aggs) > 1 or (len(aggs) >= 1 and len(plains) >= 1)
+
+
 def _exec_select(
     stmt: Select,
     tables: dict[str, TableInfo],
@@ -572,29 +586,35 @@ def _exec_select(
     tree = trees[stmt.table]
     plan = plan_statement(stmt, tables, indexes)
 
+    # GROUP BY / multi-aggregate hash path (same plan object as EXPLAIN).
+    if _uses_hash_aggregate(plan):
+        pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
+        return _exec_group_select(stmt, plan, info, pairs)
+
     if plan.access_method == ROW_COUNT:
-        return _aggregate_result(plan, [(info.row_count,)])
+        return _aggregate_result(stmt, plan, [(info.row_count,)])
 
     if plan.access_method == PK_FIRST:
         entry = tree.first_entry()
         if entry is None:
-            return _aggregate_result(plan, [])
-        return _aggregate_result(plan, [(entry[0],)])
+            return _aggregate_result(stmt, plan, [])
+        return _aggregate_result(stmt, plan, [(entry[0],)])
 
     if plan.access_method == PK_LAST:
         entry = tree.last_entry()
         if entry is None:
-            return _aggregate_result(plan, [])
-        return _aggregate_result(plan, [(entry[0],)])
+            return _aggregate_result(stmt, plan, [])
+        return _aggregate_result(stmt, plan, [(entry[0],)])
 
     pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
 
-    if plan.aggregate is not None:
-        return _exec_aggregate_over_pairs(plan, info, pairs)
+    if plan.aggregate is not None and plan.group_by is None:
+        return _exec_aggregate_over_pairs(stmt, plan, info, pairs)
 
     rows = [_decode_full_row(info, k, v) for k, v in pairs]
 
-    if plan.order_by is not None:
+    # ORDER BY on a real table column (before projection / DISTINCT).
+    if plan.order_by is not None and plan.order_by.column in info.col_names:
         if plan.needs_sort:
             col_index = info.col_names.index(plan.order_by.column)
             reverse = plan.order_by.direction == "DESC"
@@ -605,57 +625,105 @@ def _exec_select(
         elif plan.order_by.direction == "DESC":
             rows.reverse()
 
-    if plan.limit is not None:
-        rows = rows[: plan.limit]
-
     if stmt.select_list is None:
-        return {"columns": info.col_names, "rows": rows}
+        out_cols = list(info.col_names)
+        projected = rows
+    else:
+        out_cols = []
+        indices = []
+        for col, alias in stmt.select_list:
+            indices.append(info.col_names.index(col))
+            out_cols.append(alias if alias is not None else col)
+        projected = [tuple(row[i] for i in indices) for row in rows]
 
-    out_cols: list[str] = []
-    indices: list[int] = []
-    for col, alias in stmt.select_list:
-        indices.append(info.col_names.index(col))
-        out_cols.append(alias if alias is not None else col)
-    projected = [tuple(row[i] for i in indices) for row in rows]
+    if plan.distinct:
+        projected = _distinct_rows(projected)
+
+    # ORDER BY alias (not a base table column name).
+    if (
+        plan.order_by is not None
+        and plan.order_by.column not in info.col_names
+        and plan.order_by.column in out_cols
+    ):
+        idx = out_cols.index(plan.order_by.column)
+        reverse = plan.order_by.direction == "DESC"
+        projected.sort(
+            key=lambda r: _NullsFirst(r[idx]),
+            reverse=reverse,
+        )
+
+    if plan.limit is not None:
+        projected = projected[: plan.limit]
     return {"columns": out_cols, "rows": projected}
 
 
 def _aggregate_column_label(plan: Plan) -> str:
     assert plan.aggregate is not None
-    if plan.aggregate.func == "COUNT":
-        if plan.aggregate.column is None:
-            return "COUNT(*)"
-        return f"COUNT({plan.aggregate.column})"
-    return f"{plan.aggregate.func}({plan.aggregate.column})"
+    return aggregate_label(plan.aggregate)
 
 
-def _aggregate_result(plan: Plan, rows: list[tuple]) -> dict:
+def _aggregate_result(
+    stmt: Select, plan: Plan, rows: list[tuple]
+) -> dict:
     if plan.limit is not None:
         rows = rows[: plan.limit]
-    return {"columns": [_aggregate_column_label(plan)], "rows": rows}
+    if (
+        stmt.select_items is not None
+        and len(stmt.select_items) == 1
+        and stmt.select_items[0].alias is not None
+    ):
+        col = stmt.select_items[0].alias
+    else:
+        col = _aggregate_column_label(plan)
+    return {"columns": [col], "rows": rows}
 
 
 def _exec_aggregate_over_pairs(
+    stmt: Select,
     plan: Plan,
     info: TableInfo,
     pairs: list[tuple[int, bytes]],
 ) -> dict:
     assert plan.aggregate is not None
     agg = plan.aggregate
+    value = _eval_aggregate_on_pairs(info, pairs, agg)
 
+    # MIN/MAX on empty input → no rows (legacy); SUM/AVG → NULL row.
+    if value is _EMPTY_AGG:
+        return _aggregate_result(stmt, plan, [])
+    return _aggregate_result(stmt, plan, [(value,)])
+
+
+_EMPTY_AGG = object()
+
+
+def _eval_aggregate_on_pairs(
+    info: TableInfo,
+    pairs: list[tuple[int, bytes]],
+    agg: Aggregate,
+):
     if agg.func == "COUNT":
         if agg.column is None:
-            return _aggregate_result(plan, [(len(pairs),)])
+            return len(pairs)
         col_index = info.col_names.index(agg.column)
+        if agg.distinct:
+            seen: set = set()
+            for k, v in pairs:
+                val = _decode_full_row(info, k, v)[col_index]
+                if val is not None:
+                    seen.add(val)
+            return len(seen)
         count = 0
         for k, v in pairs:
             val = _decode_full_row(info, k, v)[col_index]
             if val is not None:
                 count += 1
-        return _aggregate_result(plan, [(count,)])
+        return count
 
     if not pairs:
-        return _aggregate_result(plan, [])
+        if agg.func in ("SUM", "AVG"):
+            return None
+        return _EMPTY_AGG
 
     assert agg.column is not None
     col_index = info.col_names.index(agg.column)
@@ -665,16 +733,351 @@ def _exec_aggregate_over_pairs(
         if val is not None:
             values.append(val)
 
-    # Rows matched but every value was NULL → SQL NULL.
     if not values:
-        return _aggregate_result(plan, [(None,)])
+        if agg.func in ("MIN", "MAX", "SUM", "AVG"):
+            return None
+        raise SQLSyntaxError(f"Unknown aggregate: {agg.func!r}")
 
     if agg.func == "MIN":
-        return _aggregate_result(plan, [(min(values),)])
+        return min(values)
     if agg.func == "MAX":
-        return _aggregate_result(plan, [(max(values),)])
+        return max(values)
+    if agg.func == "SUM":
+        total = values[0]
+        for v in values[1:]:
+            total = total + v
+        return total
+    if agg.func == "AVG":
+        total = values[0]
+        for v in values[1:]:
+            total = total + v
+        return total / len(values)
 
     raise SQLSyntaxError(f"Unknown aggregate: {agg.func!r}")
+
+
+def _distinct_rows(rows: list[tuple]) -> list[tuple]:
+    seen: set = set()
+    out: list[tuple] = []
+    for row in rows:
+        if row in seen:
+            continue
+        seen.add(row)
+        out.append(row)
+    return out
+
+
+def _agg_state_new(aggs: list[Aggregate]) -> list:
+    """Per-aggregate accumulator: mutable state list."""
+    states = []
+    for agg in aggs:
+        if agg.func == "COUNT":
+            states.append(set() if agg.distinct else [0])
+        elif agg.func in ("SUM", "AVG"):
+            states.append([0, 0, False, False])  # sum, n, seen, saw_real
+        elif agg.func in ("MIN", "MAX"):
+            states.append([None])  # current extreme
+        else:
+            raise SQLSyntaxError(f"Unknown aggregate: {agg.func!r}")
+    return states
+
+
+def _agg_state_feed(
+    info: TableInfo,
+    state,
+    agg: Aggregate,
+    row: tuple,
+) -> None:
+    if agg.func == "COUNT":
+        if agg.column is None:
+            if isinstance(state, set):
+                # COUNT(DISTINCT *) not supported; treat as row id.
+                state.add(id(row))
+            else:
+                state[0] += 1
+            return
+        val = row[info.col_names.index(agg.column)]
+        if val is None:
+            return
+        if isinstance(state, set):
+            state.add(val)
+        else:
+            state[0] += 1
+        return
+
+    assert agg.column is not None
+    val = row[info.col_names.index(agg.column)]
+    if val is None:
+        return
+
+    if agg.func == "SUM" or agg.func == "AVG":
+        state[0] = state[0] + val
+        state[1] += 1
+        state[2] = True
+        if isinstance(val, float):
+            state[3] = True
+        return
+    if agg.func == "MIN":
+        if state[0] is None or val < state[0]:
+            state[0] = val
+        return
+    if agg.func == "MAX":
+        if state[0] is None or val > state[0]:
+            state[0] = val
+        return
+    raise SQLSyntaxError(f"Unknown aggregate: {agg.func!r}")
+
+
+def _agg_state_finish(state, agg: Aggregate):
+    if agg.func == "COUNT":
+        return len(state) if isinstance(state, set) else state[0]
+    if agg.func == "SUM":
+        if not state[2]:
+            return None
+        return state[0]
+    if agg.func == "AVG":
+        if not state[2] or state[1] == 0:
+            return None
+        return state[0] / state[1]
+    if agg.func in ("MIN", "MAX"):
+        return state[0]
+    raise SQLSyntaxError(f"Unknown aggregate: {agg.func!r}")
+
+
+def _finalize_agg_values(
+    aggs: list[Aggregate], states: list
+) -> list:
+    return [_agg_state_finish(st, agg) for st, agg in zip(states, aggs)]
+
+
+def _exec_group_select(
+    stmt: Select,
+    plan: Plan,
+    info: TableInfo,
+    pairs: list[tuple[int, bytes]],
+) -> dict:
+    """Hash-aggregate groups, apply HAVING, project, ORDER BY, LIMIT."""
+    items = _effective_select_items(stmt, info)
+    group_cols = list(stmt.group_by or [])
+    group_indices = [info.col_names.index(c) for c in group_cols]
+    aggs = [it.aggregate for it in items if it.aggregate is not None]
+    assert all(a is not None for a in aggs)
+    agg_list: list[Aggregate] = aggs  # type: ignore[assignment]
+
+    # Ordered dict: first-seen key order follows leaf scan (PK order).
+    groups: dict[tuple, list] = {}
+    group_key_rows: dict[tuple, tuple] = {}
+
+    decoded = [_decode_full_row(info, k, v) for k, v in pairs]
+    if not group_cols:
+        # Implicit single group over the whole filtered set.
+        key: tuple = ()
+        groups[key] = _agg_state_new(agg_list)
+        group_key_rows[key] = ()
+        for row in decoded:
+            for st, agg in zip(groups[key], agg_list):
+                _agg_state_feed(info, st, agg, row)
+    else:
+        for row in decoded:
+            key = tuple(row[i] for i in group_indices)
+            if key not in groups:
+                groups[key] = _agg_state_new(agg_list)
+                group_key_rows[key] = key
+            for st, agg in zip(groups[key], agg_list):
+                _agg_state_feed(info, st, agg, row)
+
+    # Build output column names and rows.
+    out_cols: list[str] = []
+    for item in items:
+        if item.alias is not None:
+            out_cols.append(item.alias)
+        elif item.aggregate is not None:
+            out_cols.append(aggregate_label(item.aggregate))
+        else:
+            assert item.column is not None
+            out_cols.append(item.column)
+
+    result_rows: list[tuple] = []
+    having_names: list[str] = []
+    # HAVING can see group keys, aliases, and aggregate labels.
+    for col in group_cols:
+        if col not in having_names:
+            having_names.append(col)
+    for item in items:
+        label = (
+            item.alias
+            if item.alias is not None
+            else (
+                aggregate_label(item.aggregate)
+                if item.aggregate is not None
+                else item.column
+            )
+        )
+        assert label is not None
+        if label not in having_names:
+            having_names.append(label)
+        if item.aggregate is not None:
+            raw = aggregate_label(item.aggregate)
+            if raw not in having_names:
+                having_names.append(raw)
+
+    for key, states in groups.items():
+        agg_vals = _finalize_agg_values(agg_list, states)
+        agg_i = 0
+        out_row_vals: list = []
+        having_map: dict[str, Any] = {}
+        for i, col in enumerate(group_cols):
+            having_map[col] = key[i]
+        for item in items:
+            if item.aggregate is not None:
+                val = agg_vals[agg_i]
+                agg_i += 1
+                label = (
+                    item.alias
+                    if item.alias is not None
+                    else aggregate_label(item.aggregate)
+                )
+                out_row_vals.append(val)
+                having_map[label] = val
+                having_map[aggregate_label(item.aggregate)] = val
+            else:
+                assert item.column is not None
+                gidx = group_cols.index(item.column)
+                val = key[gidx]
+                out_row_vals.append(val)
+                label = item.alias if item.alias is not None else item.column
+                having_map[label] = val
+
+        if plan.having is not None:
+            having_row = tuple(
+                having_map.get(n) for n in having_names
+            )
+            if not _eval_having(
+                plan.having, having_names, having_row, having_map
+            ):
+                continue
+        result_rows.append(tuple(out_row_vals))
+
+    if plan.distinct:
+        result_rows = _distinct_rows(result_rows)
+
+    result_rows = _order_group_rows(plan, info, out_cols, result_rows, items)
+    if plan.limit is not None:
+        result_rows = result_rows[: plan.limit]
+    return {"columns": out_cols, "rows": result_rows}
+
+
+def _effective_select_items(
+    stmt: Select, info: TableInfo
+) -> list[SelectItem]:
+    if stmt.select_items is not None:
+        return stmt.select_items
+    if stmt.aggregate is not None:
+        return [SelectItem(aggregate=stmt.aggregate)]
+    if stmt.select_list is not None:
+        return [
+            SelectItem(column=col, alias=alias)
+            for col, alias in stmt.select_list
+        ]
+    # SELECT * GROUP BY ...
+    return [SelectItem(column=c) for c in info.col_names]
+
+
+def _order_group_rows(
+    plan: Plan,
+    info: TableInfo,
+    out_cols: list[str],
+    rows: list[tuple],
+    items: list[SelectItem],
+) -> list[tuple]:
+    if plan.order_by is None or not rows:
+        return rows
+
+    ob = plan.order_by
+    reverse = ob.direction == "DESC"
+    idx: Optional[int] = None
+
+    if ob.aggregate is not None:
+        label = aggregate_label(ob.aggregate)
+        if label in out_cols:
+            idx = out_cols.index(label)
+        else:
+            # Match by equivalent aggregate in select list / alias.
+            for i, item in enumerate(items):
+                if item.aggregate == ob.aggregate:
+                    idx = i
+                    break
+                if (
+                    item.aggregate is not None
+                    and item.aggregate.func == ob.aggregate.func
+                    and item.aggregate.column == ob.aggregate.column
+                    and item.aggregate.distinct == ob.aggregate.distinct
+                ):
+                    idx = i
+                    break
+        if idx is None:
+            raise SQLSyntaxError(
+                f"Unknown ORDER BY aggregate {label}"
+            )
+    elif ob.column in out_cols:
+        idx = out_cols.index(ob.column)
+    elif ob.column in info.col_names and ob.column in out_cols:
+        idx = out_cols.index(ob.column)
+    else:
+        raise SQLSyntaxError(
+            f"Unknown column {ob.column!r} in ORDER BY"
+        )
+
+    if plan.needs_sort:
+        rows = sorted(
+            rows,
+            key=lambda r: _NullsFirst(r[idx]),
+            reverse=reverse,
+        )
+    elif reverse:
+        rows = list(reversed(rows))
+    return rows
+
+
+def _eval_having(
+    expr: WhereExpr,
+    col_names: list[str],
+    row: tuple,
+    value_map: dict[str, Any],
+) -> bool:
+    """HAVING uses the same 3-valued logic as WHERE, plus aggregates."""
+    result = _eval_having_tri(expr, col_names, row, value_map)
+    return result is True
+
+
+def _eval_having_tri(
+    expr: Optional[WhereExpr],
+    col_names: list[str],
+    row: tuple,
+    value_map: dict[str, Any],
+) -> Optional[bool]:
+    if expr is None:
+        return True
+    if isinstance(expr, AggCompareWhere):
+        label = aggregate_label(expr.aggregate)
+        left = value_map[label] if label in value_map else None
+        return _sql_compare(expr.op, left, expr.value)
+    if isinstance(expr, NotWhere):
+        return _tri_not(
+            _eval_having_tri(expr.expr, col_names, row, value_map)
+        )
+    if isinstance(expr, BoolAnd):
+        return _tri_and(
+            _eval_having_tri(expr.left, col_names, row, value_map),
+            _eval_having_tri(expr.right, col_names, row, value_map),
+        )
+    if isinstance(expr, BoolOr):
+        return _tri_or(
+            _eval_having_tri(expr.left, col_names, row, value_map),
+            _eval_having_tri(expr.right, col_names, row, value_map),
+        )
+    # Column / alias predicates reuse the WHERE evaluator.
+    return _eval_where_tri(expr, col_names, row)
 
 
 def _exec_delete(

@@ -30,6 +30,7 @@ from typing import Optional, Union
 from pagedb_core.errors import SQLSyntaxError, UnknownTableError
 from pagedb_core.parser import (
     Aggregate,
+    AggCompareWhere,
     AndWhere,
     BetweenWhere,
     BoolAnd,
@@ -45,9 +46,11 @@ from pagedb_core.parser import (
     OrderBy,
     RangeWhere,
     Select,
+    SelectItem,
     Update,
     WhereClause,
     WhereExpr,
+    aggregate_label,
     format_where_expr,
 )
 
@@ -107,6 +110,10 @@ class Plan:
     index_name: Optional[str] = None
     filters: list[EqualWhere] = field(default_factory=list)
     where_filter: Optional[WhereExpr] = None
+    distinct: bool = False
+    group_by: Optional[list[str]] = None
+    having: Optional[WhereExpr] = None
+    select_items: Optional[list[SelectItem]] = None
 
 
 def plan_statement(
@@ -142,46 +149,27 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
     if info is None:
         raise UnknownTableError(f"Unknown table: {stmt.table!r}")
 
-    # Validate projection columns early.
-    if stmt.select_list is not None:
-        for col, _alias in stmt.select_list:
-            if col not in info.col_names:
-                raise SQLSyntaxError(
-                    f"Unknown column {col!r} in table {info.name!r}"
-                )
+    _validate_select_projection(stmt, info)
+    _validate_group_by(stmt, info)
+    output_names = _select_output_names(stmt, info)
+    needs_sort = _order_needs_sort(stmt, info, output_names)
 
-    # Validate ORDER BY column early (clear error before access path).
-    needs_sort = False
-    if stmt.order_by is not None:
-        if stmt.order_by.column not in info.col_names:
-            raise SQLSyntaxError(
-                f"Unknown column {stmt.order_by.column!r} "
-                f"in table {info.name!r}"
-            )
-        # PK order = leaf chain order → no comparison sort.
-        needs_sort = stmt.order_by.column != info.pk_name
+    # GROUP BY / multi-item aggregate path (hash aggregate).
+    if stmt.group_by is not None or _multi_agg_select(stmt):
+        base = _plan_for(stmt.table, stmt.where, tables, indexes)
+        if stmt.aggregate is not None:
+            base.aggregate = stmt.aggregate
+        base.estimated_rows = max(1, info.row_count // 3)
+        return _with_select_extras(base, stmt, needs_sort)
 
-    # Validate aggregate column.
+    # Validate / plan classic single aggregate.
     if stmt.aggregate is not None:
         agg = stmt.aggregate
-        if agg.func in ("MIN", "MAX"):
-            assert agg.column is not None
-            if agg.column not in info.col_names:
-                raise SQLSyntaxError(
-                    f"Unknown column {agg.column!r} in table {info.name!r}"
-                )
-
-        # Validate COUNT(col) column name.
-        if agg.func == "COUNT" and agg.column is not None:
-            if agg.column not in info.col_names:
-                raise SQLSyntaxError(
-                    f"Unknown column {agg.column!r} in table {info.name!r}"
-                )
+        _validate_one_aggregate(agg, info)
 
         # Fast paths: no WHERE, use catalog / leaf ends.
-        # COUNT(*) can use catalog row_count; COUNT(col) must scan
-        # (NULLs are skipped).
-        if stmt.where is None:
+        # COUNT(*) can use catalog row_count; COUNT(col) / DISTINCT must scan.
+        if stmt.where is None and not agg.distinct:
             if agg.func == "COUNT" and agg.column is None:
                 return _with_select_extras(
                     Plan(
@@ -219,25 +207,196 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
                     needs_sort,
                 )
 
-        # Otherwise: same access path as a normal SELECT, then aggregate.
         base = _plan_for(stmt.table, stmt.where, tables, indexes)
         base.aggregate = agg
         base.estimated_rows = 1
         return _with_select_extras(base, stmt, needs_sort)
 
-    # Plain SELECT * / columns (optional WHERE / ORDER BY / LIMIT).
+    # Plain SELECT * / columns (optional WHERE / ORDER BY / LIMIT / DISTINCT).
     base = _plan_for(stmt.table, stmt.where, tables, indexes)
     return _with_select_extras(base, stmt, needs_sort)
+
+
+def _multi_agg_select(stmt: Select) -> bool:
+    if stmt.select_items is None:
+        return False
+    aggs = [it for it in stmt.select_items if it.aggregate is not None]
+    return len(aggs) > 1 or (
+        len(aggs) >= 1
+        and any(it.aggregate is None for it in stmt.select_items)
+    )
+
+
+def _validate_one_aggregate(agg: Aggregate, info) -> None:
+    if agg.func in ("MIN", "MAX", "SUM", "AVG"):
+        assert agg.column is not None
+        if agg.column not in info.col_names:
+            raise SQLSyntaxError(
+                f"Unknown column {agg.column!r} in table {info.name!r}"
+            )
+        if agg.func in ("SUM", "AVG"):
+            col_type = dict(info.columns)[agg.column]
+            if col_type not in ("INT", "REAL"):
+                raise SQLSyntaxError(
+                    f"{agg.func} requires INT or REAL column, "
+                    f"got {col_type} for {agg.column!r}"
+                )
+    if agg.func == "COUNT" and agg.column is not None:
+        if agg.column not in info.col_names:
+            raise SQLSyntaxError(
+                f"Unknown column {agg.column!r} in table {info.name!r}"
+            )
+
+
+def _validate_select_projection(stmt: Select, info) -> None:
+    if stmt.select_list is not None:
+        for col, _alias in stmt.select_list:
+            if col not in info.col_names:
+                raise SQLSyntaxError(
+                    f"Unknown column {col!r} in table {info.name!r}"
+                )
+    if stmt.select_items is not None:
+        for item in stmt.select_items:
+            if item.column is not None and item.column not in info.col_names:
+                raise SQLSyntaxError(
+                    f"Unknown column {item.column!r} in table {info.name!r}"
+                )
+            if item.aggregate is not None:
+                _validate_one_aggregate(item.aggregate, info)
+    if stmt.aggregate is not None and stmt.select_items is None:
+        _validate_one_aggregate(stmt.aggregate, info)
+
+
+def _validate_group_by(stmt: Select, info) -> None:
+    if stmt.group_by is None:
+        return
+    for col in stmt.group_by:
+        if col not in info.col_names:
+            raise SQLSyntaxError(
+                f"Unknown column {col!r} in GROUP BY "
+                f"for table {info.name!r}"
+            )
+    group_set = set(stmt.group_by)
+    plain_cols: list[str] = []
+    if stmt.select_items is not None:
+        for item in stmt.select_items:
+            if item.aggregate is None and item.column is not None:
+                plain_cols.append(item.column)
+    elif stmt.select_list is not None:
+        plain_cols = [col for col, _a in stmt.select_list]
+    elif stmt.select_list is None and stmt.aggregate is None:
+        # SELECT * with GROUP BY — every column must be grouped.
+        plain_cols = list(info.col_names)
+
+    for col in plain_cols:
+        if col not in group_set:
+            raise SQLSyntaxError(
+                f"Column {col!r} must appear in GROUP BY"
+            )
+
+
+def _select_output_names(stmt: Select, info) -> list[str]:
+    if stmt.select_items is not None:
+        names: list[str] = []
+        for item in stmt.select_items:
+            if item.alias is not None:
+                names.append(item.alias)
+            elif item.aggregate is not None:
+                names.append(aggregate_label(item.aggregate))
+            else:
+                assert item.column is not None
+                names.append(item.column)
+        return names
+    if stmt.aggregate is not None:
+        return [aggregate_label(stmt.aggregate)]
+    if stmt.select_list is not None:
+        return [
+            alias if alias is not None else col
+            for col, alias in stmt.select_list
+        ]
+    return list(info.col_names)
+
+
+def _order_needs_sort(
+    stmt: Select, info, output_names: list[str]
+) -> bool:
+    if stmt.order_by is None:
+        return False
+
+    ob = stmt.order_by
+    # Aggregate expression in ORDER BY always needs a sort of groups.
+    if ob.aggregate is not None:
+        return True
+
+    name = ob.column
+    # Alias that refers to PK column in the projection → no sort.
+    if name in output_names:
+        # Resolve alias back to source column when possible.
+        src = _resolve_order_source_column(stmt, info, name)
+        if src == info.pk_name:
+            return False
+        if src is not None:
+            return src != info.pk_name
+        # Alias of an aggregate → sort.
+        return True
+
+    if name in info.col_names:
+        return name != info.pk_name
+
+    # Allow ORDER BY alias / aggregate label already covered; else error.
+    if name not in output_names:
+        raise SQLSyntaxError(
+            f"Unknown column {name!r} in ORDER BY "
+            f"for table {info.name!r}"
+        )
+    return True
+
+
+def _resolve_order_source_column(
+    stmt: Select, info, name: str
+) -> Optional[str]:
+    """Map an ORDER BY name/alias to a base table column when possible."""
+    if stmt.select_items is not None:
+        for item in stmt.select_items:
+            label = (
+                item.alias
+                if item.alias is not None
+                else (
+                    aggregate_label(item.aggregate)
+                    if item.aggregate is not None
+                    else item.column
+                )
+            )
+            if label == name:
+                if item.aggregate is not None:
+                    return None
+                return item.column
+    if stmt.select_list is not None:
+        for col, alias in stmt.select_list:
+            if (alias if alias is not None else col) == name:
+                return col
+    if name in info.col_names:
+        return name
+    return None
 
 
 def _with_select_extras(
     plan: Plan, stmt: Select, needs_sort: bool
 ) -> Plan:
-    """Attach ORDER BY / LIMIT from the Select onto an access Plan."""
+    """Attach ORDER BY / LIMIT / DISTINCT / GROUP / HAVING onto a Plan."""
     plan.order_by = stmt.order_by
     plan.needs_sort = needs_sort if stmt.order_by is not None else False
     plan.limit = stmt.limit
-    if stmt.limit is not None and plan.aggregate is None:
+    plan.distinct = stmt.distinct
+    plan.group_by = stmt.group_by
+    plan.having = stmt.having
+    plan.select_items = stmt.select_items
+    grouped = stmt.group_by is not None or _multi_agg_select(stmt)
+    if (
+        stmt.limit is not None
+        and plan.aggregate is None
+        and not grouped
+    ):
         plan.estimated_rows = min(plan.estimated_rows, stmt.limit)
     return plan
 
@@ -694,9 +853,7 @@ def format_condition(
 
 
 def _format_aggregate(aggregate: Aggregate) -> str:
-    if aggregate.func == "COUNT":
-        return "COUNT(*)"
-    return f"{aggregate.func}({aggregate.column})"
+    return aggregate_label(aggregate)
 
 
 def format_plan_lines(plan: Plan) -> list[str]:
@@ -704,7 +861,7 @@ def format_plan_lines(plan: Plan) -> list[str]:
     Readable lines for EXPLAIN / the CLI.
 
     Always includes Plan / Condition / Estimated rows.  Optionally adds
-    Aggregate, Order (no sort | SORT), and Limit when present on the plan.
+    Group, Having, Distinct, Aggregate, Order (no sort | SORT), and Limit.
     INDEX_LOOKUP includes the index name: "using idx_name".
     """
     if (
@@ -723,7 +880,25 @@ def format_plan_lines(plan: Plan) -> list[str]:
         f"Condition: {format_condition(plan.condition, plan.filters, plan.where_filter)}",
     ]
 
-    if plan.aggregate is not None:
+    if plan.group_by is not None:
+        keys = ", ".join(plan.group_by)
+        lines.append(f"Group: hash aggregate by {keys}")
+    elif plan.select_items is not None and any(
+        it.aggregate is not None for it in plan.select_items
+    ):
+        # Multi-aggregate / mixed items without explicit keys still hash.
+        if plan.aggregate is None or len(
+            [it for it in plan.select_items if it.aggregate is not None]
+        ) > 1:
+            lines.append("Group: hash aggregate")
+
+    if plan.having is not None:
+        lines.append(f"Having: {format_where_expr(plan.having)}")
+
+    if plan.distinct:
+        lines.append("Distinct: yes")
+
+    if plan.aggregate is not None and plan.group_by is None:
         label = _format_aggregate(plan.aggregate)
         if plan.access_method == ROW_COUNT:
             lines.append(f"Aggregate: {label} (row count)")
@@ -732,6 +907,15 @@ def format_plan_lines(plan: Plan) -> list[str]:
         elif plan.access_method == PK_LAST:
             lines.append(f"Aggregate: {label} (last leaf)")
         else:
+            lines.append(f"Aggregate: {label} (scan)")
+    elif plan.select_items is not None:
+        aggs = [
+            it.aggregate
+            for it in plan.select_items
+            if it.aggregate is not None
+        ]
+        if aggs and plan.group_by is None and len(aggs) == 1:
+            label = _format_aggregate(aggs[0])
             lines.append(f"Aggregate: {label} (scan)")
 
     if plan.order_by is not None:
