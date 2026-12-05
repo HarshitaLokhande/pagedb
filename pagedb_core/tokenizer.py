@@ -21,6 +21,9 @@ from pagedb_core.errors import SQLSyntaxError
 KEYWORDS = {
     "CREATE",
     "TABLE",
+    "INDEX",
+    "DROP",
+    "ON",
     "INSERT",
     "INTO",
     "VALUES",

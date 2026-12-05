@@ -7,9 +7,12 @@ The Database owns the catalog and open trees; this module focuses on
 SELECT / UPDATE / DELETE go through the planner first.  The plan's
 access_method decides how we read rows, so EXPLAIN always matches
 what really runs.
+
+Secondary indexes (Day 19) are maintained here on INSERT / UPDATE /
+DELETE; CREATE INDEX / DROP INDEX are handled via Database callbacks.
 """
 
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 from pagedb_core.btree import BPlusTree
 from pagedb_core.errors import (
@@ -17,11 +20,14 @@ from pagedb_core.errors import (
     SQLSyntaxError,
     UnknownTableError,
 )
+from pagedb_core.indexutil import INDEX_PK_MAX, make_index_key
 from pagedb_core.parser import (
     Begin,
     Commit,
+    CreateIndex,
     CreateTable,
     Delete,
+    DropIndex,
     EqualWhere,
     Explain,
     Insert,
@@ -79,12 +85,32 @@ class TableInfo:
         return self.col_types[1:]
 
 
+class IndexInfo:
+    """In-memory description of one secondary index (mirrors the catalog)."""
+
+    def __init__(
+        self,
+        name: str,
+        table: str,
+        column: str,
+        root_page: int,
+    ):
+        self.name = name
+        self.table = table
+        self.column = column
+        self.root_page = root_page
+
+
 def execute_statement(
     stmt: Statement,
     tables: dict[str, TableInfo],
     trees: dict[str, BPlusTree],
     create_table_cb,
     sync_root_cb,
+    indexes: Optional[dict[str, IndexInfo]] = None,
+    index_trees: Optional[dict[str, BPlusTree]] = None,
+    create_index_cb=None,
+    drop_index_cb=None,
 ) -> Any:
     """
     Dispatch one statement.
@@ -92,23 +118,53 @@ def execute_statement(
     create_table_cb(CreateTable) -> None
         Database allocates a tree + writes the catalog.
     sync_root_cb(table_name)
-        After inserts/deletes/updates, persist root + row_count.
+        After inserts/deletes/updates, persist roots + row_count + indexes.
+    create_index_cb / drop_index_cb
+        Database allocates or frees an index tree and updates the catalog.
     """
+    if indexes is None:
+        indexes = {}
+    if index_trees is None:
+        index_trees = {}
+
     if isinstance(stmt, CreateTable):
         create_table_cb(stmt)
         return {"ok": True, "action": "create_table", "table": stmt.name}
 
+    if isinstance(stmt, CreateIndex):
+        if create_index_cb is None:
+            raise SQLSyntaxError("CREATE INDEX is not wired up")
+        create_index_cb(stmt)
+        return {
+            "ok": True,
+            "action": "create_index",
+            "index": stmt.name,
+            "table": stmt.table,
+        }
+
+    if isinstance(stmt, DropIndex):
+        if drop_index_cb is None:
+            raise SQLSyntaxError("DROP INDEX is not wired up")
+        drop_index_cb(stmt)
+        return {"ok": True, "action": "drop_index", "index": stmt.name}
+
     if isinstance(stmt, Insert):
-        return _exec_insert(stmt, tables, trees, sync_root_cb)
+        return _exec_insert(
+            stmt, tables, trees, sync_root_cb, indexes, index_trees
+        )
 
     if isinstance(stmt, Select):
         return _exec_select(stmt, tables, trees)
 
     if isinstance(stmt, Delete):
-        return _exec_delete(stmt, tables, trees, sync_root_cb)
+        return _exec_delete(
+            stmt, tables, trees, sync_root_cb, indexes, index_trees
+        )
 
     if isinstance(stmt, Update):
-        return _exec_update(stmt, tables, trees, sync_root_cb)
+        return _exec_update(
+            stmt, tables, trees, sync_root_cb, indexes, index_trees
+        )
 
     if isinstance(stmt, Explain):
         return _exec_explain(stmt, tables)
@@ -121,6 +177,45 @@ def execute_statement(
         )
 
     raise SQLSyntaxError(f"Unsupported statement type: {type(stmt).__name__}")
+
+
+def _indexes_on_table(
+    indexes: dict[str, IndexInfo], table: str
+) -> list[IndexInfo]:
+    return [idx for idx in indexes.values() if idx.table == table]
+
+
+def _require_indexable_pk(pk: int, table_indexes: list[IndexInfo]) -> None:
+    """Secondary indexes pack the PK into 31 bits — refuse out-of-range PKs."""
+    if not table_indexes:
+        return
+    if pk < 0 or pk > INDEX_PK_MAX:
+        raise SQLSyntaxError(
+            f"Primary key must be between 0 and {INDEX_PK_MAX} "
+            f"(2**31-1) when the table has a secondary index, got {pk}"
+        )
+
+
+def _row_column_value(info: TableInfo, full_row: tuple, column: str):
+    return full_row[info.col_names.index(column)]
+
+
+def _index_insert(
+    idx: IndexInfo,
+    index_trees: dict[str, BPlusTree],
+    value,
+    pk: int,
+) -> None:
+    index_trees[idx.name].insert(make_index_key(value, pk), b"")
+
+
+def _index_delete(
+    idx: IndexInfo,
+    index_trees: dict[str, BPlusTree],
+    value,
+    pk: int,
+) -> None:
+    index_trees[idx.name].delete(make_index_key(value, pk))
 
 
 def _get_table(
@@ -148,9 +243,12 @@ def _exec_insert(
     tables: dict[str, TableInfo],
     trees: dict[str, BPlusTree],
     sync_root_cb,
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
 ) -> dict:
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
+    table_indexes = _indexes_on_table(indexes, stmt.table)
 
     if len(stmt.values) != len(info.columns):
         raise ColumnCountError(
@@ -171,13 +269,29 @@ def _exec_insert(
 
     pk = stmt.values[0]
     assert isinstance(pk, int)
+    _require_indexable_pk(pk, table_indexes)
+
     # B+ tree insert replaces an existing key; only bump the count for
-    # a brand-new primary key.
-    existed = tree.search(pk) is not None
+    # a brand-new primary key.  If replacing, drop old secondary keys first.
+    old_payload = tree.search(pk)
+    existed = old_payload is not None
+    if existed:
+        assert old_payload is not None
+        old_full = _decode_full_row(info, pk, old_payload)
+        for idx in table_indexes:
+            old_val = _row_column_value(info, old_full, idx.column)
+            _index_delete(idx, index_trees, old_val, pk)
+
     payload = encode_row(info.non_key_types, list(stmt.values[1:]))
     tree.insert(pk, payload)
     if not existed:
         info.row_count += 1
+
+    new_full = tuple(stmt.values)
+    for idx in table_indexes:
+        new_val = _row_column_value(info, new_full, idx.column)
+        _index_insert(idx, index_trees, new_val, pk)
+
     sync_root_cb(stmt.table)
 
     return {"ok": True, "action": "insert", "table": stmt.table}
@@ -281,6 +395,8 @@ def _exec_delete(
     tables: dict[str, TableInfo],
     trees: dict[str, BPlusTree],
     sync_root_cb,
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
 ) -> dict:
     """
     DELETE matching rows.
@@ -290,13 +406,19 @@ def _exec_delete(
     """
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
+    table_indexes = _indexes_on_table(indexes, stmt.table)
     plan = plan_statement(stmt, tables)
 
-    # Snapshot matching keys before any mutation.
-    keys = [k for k, _v in _fetch_pairs(plan, info, tree)]
+    # Snapshot matching (key, payload) before any mutation.
+    pairs = _fetch_pairs(plan, info, tree)
 
     deleted = 0
-    for key in keys:
+    for key, old_payload in pairs:
+        if table_indexes:
+            old_full = _decode_full_row(info, key, old_payload)
+            for idx in table_indexes:
+                old_val = _row_column_value(info, old_full, idx.column)
+                _index_delete(idx, index_trees, old_val, key)
         if tree.delete(key):
             deleted += 1
             info.row_count -= 1
@@ -316,15 +438,19 @@ def _exec_update(
     tables: dict[str, TableInfo],
     trees: dict[str, BPlusTree],
     sync_root_cb,
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
 ) -> dict:
     """
     UPDATE matching rows' non-key columns.
 
     Collect matches first (same reason as DELETE), then rewrite each
     row with tree.insert (upsert).  Changing the primary key is refused.
+    Indexed columns that change also update their secondary trees.
     """
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
+    table_indexes = _indexes_on_table(indexes, stmt.table)
     plan = plan_statement(stmt, tables)
 
     # Refuse updating the primary key — keys identify rows in the tree.
@@ -351,11 +477,14 @@ def _exec_update(
                 f"Column {col_name!r} is TEXT, got {value!r}"
             )
 
+    assignment_map = dict(stmt.assignments)
+
     # Snapshot (key, old payload) before mutating — same plan as SELECT.
     pairs = _fetch_pairs(plan, info, tree)
 
     updated = 0
     for key, old_payload in pairs:
+        old_full = _decode_full_row(info, key, old_payload)
         # Start from the current non-key values, then apply SET clauses.
         values = list(decode_row(info.non_key_types, old_payload))
         for col_name, new_value in stmt.assignments:
@@ -365,6 +494,17 @@ def _exec_update(
             values[col_index] = new_value
 
         new_payload = encode_row(info.non_key_types, values)
+        new_full = _decode_full_row(info, key, new_payload)
+
+        for idx in table_indexes:
+            if idx.column not in assignment_map:
+                continue
+            old_val = _row_column_value(info, old_full, idx.column)
+            new_val = _row_column_value(info, new_full, idx.column)
+            if old_val != new_val:
+                _index_delete(idx, index_trees, old_val, key)
+                _index_insert(idx, index_trees, new_val, key)
+
         tree.insert(key, new_payload)
         sync_root_cb(stmt.table)
         updated += 1

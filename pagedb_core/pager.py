@@ -33,9 +33,9 @@ MAGIC = b"PAGEDB01"
 # a way that old files cannot be read (variable-length leaves, then
 # TEXT fields using a 2-byte length for larger values, then catalog
 # row counts for the query planner, then a database-wide free-list head
-# in the catalog).
+# in the catalog, then secondary-index catalog entries).
 # Version 0 / missing = pre-variable-record files (no longer supported).
-FORMAT_VERSION = 5
+FORMAT_VERSION = 6
 
 # Header layout inside page 0:
 #   bytes 0-7   : MAGIC           (8 bytes)

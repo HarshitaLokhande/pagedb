@@ -256,6 +256,25 @@ class BPlusTree:
         tree.root = root_page
         return tree
 
+    def free_entire_tree(self) -> None:
+        """
+        Push every page of this tree onto the free list.
+
+        Used by DROP INDEX so index pages can be reused.  After this call
+        the tree object must not be used for lookups or mutations.
+        """
+        to_visit = [self.root]
+        pages: list[int] = []
+        while to_visit:
+            page_num = to_visit.pop()
+            pages.append(page_num)
+            page = self.pager.read_page(page_num)
+            if not self._is_leaf(page):
+                _, children = self._internal_read_all(page)
+                to_visit.extend(children)
+        for page_num in pages:
+            self._free_page(page_num)
+
     @property
     def _free_head(self) -> int:
         """Compatibility alias for the free-list head."""

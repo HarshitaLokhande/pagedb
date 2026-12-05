@@ -4,6 +4,8 @@ parser.py — turn a token list into a simple statement object.
 Supported shapes (keywords already uppercased by the tokenizer):
 
     CREATE TABLE name (col TYPE, ...)
+    CREATE INDEX name ON table (column)
+    DROP INDEX name
     INSERT INTO name VALUES (v1, v2, ...)
     SELECT * FROM name
     SELECT * FROM name WHERE col = value
@@ -34,6 +36,22 @@ from pagedb_core.tokenizer import Token
 class CreateTable:
     name: str
     columns: list[tuple[str, str]]  # [(col_name, "INT"|"TEXT"), ...]
+
+
+@dataclass
+class CreateIndex:
+    """CREATE INDEX name ON table (column)."""
+
+    name: str
+    table: str
+    column: str
+
+
+@dataclass
+class DropIndex:
+    """DROP INDEX name."""
+
+    name: str
 
 
 @dataclass
@@ -131,6 +149,8 @@ class Explain:
 
 Statement = Union[
     CreateTable,
+    CreateIndex,
+    DropIndex,
     Insert,
     Select,
     Delete,
@@ -198,6 +218,8 @@ def parse(tokens: list[Token]) -> Statement:
 
     if first.kind == "KEYWORD" and first.value == "CREATE":
         stmt = _parse_create(cur)
+    elif first.kind == "KEYWORD" and first.value == "DROP":
+        stmt = _parse_drop(cur)
     elif first.kind == "KEYWORD" and first.value == "INSERT":
         stmt = _parse_insert(cur)
     elif first.kind == "KEYWORD" and first.value == "SELECT":
@@ -216,7 +238,7 @@ def parse(tokens: list[Token]) -> Statement:
         stmt = _parse_rollback(cur)
     else:
         raise SQLSyntaxError(
-            f"Statement must start with CREATE, INSERT, SELECT, "
+            f"Statement must start with CREATE, DROP, INSERT, SELECT, "
             f"DELETE, UPDATE, EXPLAIN, BEGIN, COMMIT, or ROLLBACK, "
             f"got {first.value!r}"
         )
@@ -270,8 +292,15 @@ def _parse_rollback(cur: _Cursor) -> Rollback:
     return Rollback()
 
 
-def _parse_create(cur: _Cursor) -> CreateTable:
+def _parse_create(cur: _Cursor) -> Union[CreateTable, CreateIndex]:
     cur.expect_keyword("CREATE")
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "INDEX":
+        return _parse_create_index(cur)
+    return _parse_create_table(cur)
+
+
+def _parse_create_table(cur: _Cursor) -> CreateTable:
     cur.expect_keyword("TABLE")
     name = cur.expect("IDENT").value
     assert isinstance(name, str)
@@ -307,6 +336,30 @@ def _parse_create(cur: _Cursor) -> CreateTable:
         )
 
     return CreateTable(name=name, columns=columns)
+
+
+def _parse_create_index(cur: _Cursor) -> CreateIndex:
+    """CREATE INDEX name ON table (column)"""
+    cur.expect_keyword("INDEX")
+    name = cur.expect("IDENT").value
+    assert isinstance(name, str)
+    cur.expect_keyword("ON")
+    table = cur.expect("IDENT").value
+    assert isinstance(table, str)
+    cur.expect("LPAREN")
+    column = cur.expect("IDENT").value
+    assert isinstance(column, str)
+    cur.expect("RPAREN")
+    return CreateIndex(name=name, table=table, column=column)
+
+
+def _parse_drop(cur: _Cursor) -> DropIndex:
+    """DROP INDEX name"""
+    cur.expect_keyword("DROP")
+    cur.expect_keyword("INDEX")
+    name = cur.expect("IDENT").value
+    assert isinstance(name, str)
+    return DropIndex(name=name)
 
 
 def _parse_insert(cur: _Cursor) -> Insert:

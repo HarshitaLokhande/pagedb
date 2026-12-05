@@ -22,6 +22,14 @@ class DuplicateTableError(PageDBError):
     """CREATE TABLE was asked for a name that already exists."""
 
 
+class DuplicateIndexError(PageDBError):
+    """CREATE INDEX was asked for a name that already exists."""
+
+
+class UnknownIndexError(PageDBError):
+    """A statement named an index that does not exist."""
+
+
 class ColumnCountError(PageDBError):
     """INSERT provided the wrong number of values for the table."""
 
