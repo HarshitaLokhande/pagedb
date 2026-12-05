@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 
 from pagedb_core.database import Database
+from pagedb_core.file_lock import lock_path_for
 from pagedb_core.wal import wal_path_for
 
 # Path to the helper script that performs work then hard-exits.
@@ -36,9 +37,10 @@ class TestRealCrashRecovery(unittest.TestCase):
         os.close(fd)
         os.remove(self.path)  # worker creates a fresh database
         self.wal_path = wal_path_for(self.path)
+        self.lock_path = lock_path_for(self.path)
 
     def tearDown(self) -> None:
-        for p in (self.path, self.wal_path):
+        for p in (self.path, self.wal_path, self.lock_path):
             if os.path.exists(p):
                 try:
                     os.remove(p)

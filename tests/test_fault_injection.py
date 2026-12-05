@@ -23,6 +23,7 @@ import unittest
 from typing import Any, BinaryIO
 
 from pagedb_core.database import Database
+from pagedb_core.file_lock import lock_path_for
 from pagedb_core.pager import PAGE_SIZE
 from pagedb_core.wal import (
     PAGE_RECORD_SIZE,
@@ -362,6 +363,14 @@ def _abandon(db: Database | None) -> None:
                 pass
     except Exception:
         pass
+    # Process death would release the OS file lock and clear this
+    # process's lock registry — simulate that so reopen can succeed.
+    try:
+        lock = getattr(db, "_file_lock", None)
+        if lock is not None:
+            lock.release()
+    except Exception:
+        pass
 
 
 class TestFaultInjection(unittest.TestCase):
@@ -374,7 +383,7 @@ class TestFaultInjection(unittest.TestCase):
         self.wal_path = wal_path_for(self.path)
 
     def tearDown(self) -> None:
-        _cleanup(self.path, self.wal_path)
+        _cleanup(self.path, self.wal_path, lock_path_for(self.path))
 
     def _reopen_and_assert(
         self,

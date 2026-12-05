@@ -32,3 +32,7 @@ class ValueTooLongError(PageDBError):
 
 class TransactionError(PageDBError):
     """BEGIN / COMMIT / ROLLBACK used incorrectly (nested or missing BEGIN)."""
+
+
+class DatabaseLockedError(PageDBError):
+    """Another process or connection already holds the single-writer lock."""

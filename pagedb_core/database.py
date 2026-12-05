@@ -22,6 +22,7 @@ catalog, and B+ tree roots to the state captured at BEGIN.
 """
 
 import struct
+import threading
 from typing import Any
 
 from pagedb_core.btree import BPlusTree
@@ -32,6 +33,7 @@ from pagedb_core.errors import (
     UnknownTableError,
 )
 from pagedb_core.executor import TableInfo, execute_statement
+from pagedb_core.file_lock import FileLock
 from pagedb_core.pager import PAGE_SIZE, Pager
 from pagedb_core.parser import (
     Begin,
@@ -57,23 +59,34 @@ class Database:
 
     def __init__(self, path: str):
         self.path = path
-        self.pager = Pager(path)
-        self.tables: dict[str, TableInfo] = {}
-        self.trees: dict[str, BPlusTree] = {}
+        # Serialize statements from multiple threads on this object.
+        self._thread_lock = threading.Lock()
+        # Single-writer OS lock on the companion path+"-lock" file.
+        self._file_lock = FileLock(path)
+        self._file_lock.acquire()
 
-        # Catalog snapshot taken at BEGIN (restored on ROLLBACK).
-        self._txn_tables: dict[str, TableInfo] | None = None
+        try:
+            self.pager = Pager(path)
+            self.tables: dict[str, TableInfo] = {}
+            self.trees: dict[str, BPlusTree] = {}
 
-        # Brand-new file: only page 0 exists.  Allocate the catalog page.
-        header = self.pager.read_page(0)
-        page_count = struct.unpack_from("<I", header, 12)[0]
+            # Catalog snapshot taken at BEGIN (restored on ROLLBACK).
+            self._txn_tables: dict[str, TableInfo] | None = None
 
-        if page_count == 1:
-            page_num = self.pager.allocate_page()
-            assert page_num == CATALOG_PAGE
-            self._write_catalog()
-        else:
-            self._load_catalog()
+            # Brand-new file: only page 0 exists.  Allocate the catalog page.
+            header = self.pager.read_page(0)
+            page_count = struct.unpack_from("<I", header, 12)[0]
+
+            if page_count == 1:
+                page_num = self.pager.allocate_page()
+                assert page_num == CATALOG_PAGE
+                self._write_catalog()
+            else:
+                self._load_catalog()
+        except BaseException:
+            # Failed open must not leave the lock held (registry + OS).
+            self._file_lock.release()
+            raise
 
     # ------------------------------------------------------------------
     # Public API
@@ -86,44 +99,50 @@ class Database:
         Autocommit: INSERT, CREATE TABLE, DELETE, and UPDATE each get a
         WAL commit marker.  Inside BEGIN ... COMMIT, markers wait for COMMIT.
         """
-        tokens = tokenize(sql)
-        stmt = parse(tokens)
+        with self._thread_lock:
+            tokens = tokenize(sql)
+            stmt = parse(tokens)
 
-        # --- transaction control statements ---
-        if isinstance(stmt, Begin):
-            self._begin()
-            return {"ok": True, "action": "begin"}
+            # --- transaction control statements ---
+            if isinstance(stmt, Begin):
+                self._begin()
+                return {"ok": True, "action": "begin"}
 
-        if isinstance(stmt, Commit):
-            self._commit()
-            return {"ok": True, "action": "commit"}
+            if isinstance(stmt, Commit):
+                self._commit()
+                return {"ok": True, "action": "commit"}
 
-        if isinstance(stmt, Rollback):
-            self._rollback()
-            return {"ok": True, "action": "rollback"}
+            if isinstance(stmt, Rollback):
+                self._rollback()
+                return {"ok": True, "action": "rollback"}
 
-        # --- data / schema statements ---
-        result = execute_statement(
-            stmt,
-            self.tables,
-            self.trees,
-            create_table_cb=self._create_table,
-            sync_root_cb=self._sync_root,
-        )
-        # Autocommit only when we are NOT inside an explicit transaction.
-        if (
-            isinstance(stmt, (CreateTable, Insert, Delete, Update))
-            and not self.pager.in_transaction
-        ):
-            self.pager.commit()
-        return result
+            # --- data / schema statements ---
+            result = execute_statement(
+                stmt,
+                self.tables,
+                self.trees,
+                create_table_cb=self._create_table,
+                sync_root_cb=self._sync_root,
+            )
+            # Autocommit only when we are NOT inside an explicit transaction.
+            if (
+                isinstance(stmt, (CreateTable, Insert, Delete, Update))
+                and not self.pager.in_transaction
+            ):
+                self.pager.commit()
+            return result
 
     def close(self) -> None:
-        """Flush and close the underlying file."""
-        self.pager.close()
-        self.tables.clear()
-        self.trees.clear()
-        self._txn_tables = None
+        """Flush and close the underlying file; release the writer lock."""
+        with self._thread_lock:
+            if getattr(self, "pager", None) is not None:
+                self.pager.close()
+                self.pager = None  # type: ignore[assignment]
+            self.tables.clear()
+            self.trees.clear()
+            self._txn_tables = None
+            if getattr(self, "_file_lock", None) is not None:
+                self._file_lock.release()
 
     def export_tree(self, table_name: str) -> dict:
         """
@@ -131,10 +150,11 @@ class Database:
 
         Raises UnknownTableError if the table is not in the catalog.
         """
-        tree = self.trees.get(table_name)
-        if tree is None:
-            raise UnknownTableError(f"Unknown table: {table_name!r}")
-        return tree.export_structure()
+        with self._thread_lock:
+            tree = self.trees.get(table_name)
+            if tree is None:
+                raise UnknownTableError(f"Unknown table: {table_name!r}")
+            return tree.export_structure()
 
     # ------------------------------------------------------------------
     # BEGIN / COMMIT / ROLLBACK

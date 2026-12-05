@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 *.db
 *-wal
+*-lock
 .pytest_cache/
 
 # Benchmark working databases (results.md is kept)
