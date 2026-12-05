@@ -39,6 +39,17 @@ KEYWORDS = {
     "AS",
     "INT",
     "TEXT",
+    "REAL",
+    "BOOLEAN",
+    "NULL",
+    "TRUE",
+    "FALSE",
+    "UNIQUE",
+    "DEFAULT",
+    "IS",
+    "ALTER",
+    "ADD",
+    "COLUMN",
     "BEGIN",
     "COMMIT",
     "ROLLBACK",
@@ -62,7 +73,7 @@ class Token:
     """One piece of the SQL input."""
 
     kind: str
-    value: Union[str, int]
+    value: Union[str, int, float]
 
 
 def tokenize(sql: str) -> list[Token]:
@@ -143,7 +154,7 @@ def tokenize(sql: str) -> list[Token]:
             i += 1  # skip closing quote
             continue
 
-        # --- number (optional leading minus) ---
+        # --- number (int or float; optional leading minus) ---
         if ch.isdigit() or (
             ch == "-" and i + 1 < n and sql[i + 1].isdigit()
         ):
@@ -152,7 +163,14 @@ def tokenize(sql: str) -> list[Token]:
                 i += 1
             while i < n and sql[i].isdigit():
                 i += 1
-            tokens.append(Token("NUMBER", int(sql[start:i])))
+            # Fractional part → FLOAT
+            if i < n and sql[i] == "." and i + 1 < n and sql[i + 1].isdigit():
+                i += 1
+                while i < n and sql[i].isdigit():
+                    i += 1
+                tokens.append(Token("FLOAT", float(sql[start:i])))
+            else:
+                tokens.append(Token("NUMBER", int(sql[start:i])))
             continue
 
         # --- identifier or keyword ---

@@ -40,6 +40,16 @@ Transactions:
 # Formatting helpers (unit-tested without the interactive loop)
 # ---------------------------------------------------------------------------
 
+def _format_cell(cell: Any) -> str:
+    if cell is None:
+        return "NULL"
+    if cell is True:
+        return "TRUE"
+    if cell is False:
+        return "FALSE"
+    return str(cell)
+
+
 def format_select_table(columns: list[str], rows: list[tuple]) -> str:
     """
     Render SELECT output as a simple aligned ASCII table plus a row count.
@@ -50,7 +60,7 @@ def format_select_table(columns: list[str], rows: list[tuple]) -> str:
          1 | Alice
         1 row
     """
-    str_rows = [[str(cell) for cell in row] for row in rows]
+    str_rows = [[_format_cell(cell) for cell in row] for row in rows]
     widths = [len(col) for col in columns]
     for row in str_rows:
         for i, cell in enumerate(row):
@@ -91,6 +101,11 @@ def format_result(result: dict[str, Any]) -> str:
         return "\n".join(str(line) for line in lines)
     if action == "create_table":
         return f"Created table {table}."
+    if action == "drop_table":
+        return f"Dropped table {table}."
+    if action == "alter_table":
+        col = result.get("column", "")
+        return f"Altered table {table}: added column {col}."
     if action == "insert":
         n = int(result.get("rowcount", 1))
         unit = "row" if n == 1 else "rows"

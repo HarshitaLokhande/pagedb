@@ -6,6 +6,7 @@ import unittest
 
 from pagedb_core.errors import SQLSyntaxError
 from pagedb_core.parser import (
+    ColumnDef,
     CreateTable,
     EqualWhere,
     Insert,
@@ -22,9 +23,10 @@ class TestParser(unittest.TestCase):
         self.assertIsInstance(stmt, CreateTable)
         self.assertEqual(stmt.name, "users")
         self.assertEqual(
-            stmt.columns,
+            [(c.name, c.col_type) for c in stmt.columns],
             [("id", "INT"), ("name", "TEXT"), ("age", "INT")],
         )
+        self.assertTrue(stmt.columns[0].not_null)
 
     def test_parse_insert(self):
         stmt = parse(tokenize("INSERT INTO users VALUES (1, 'Alice', 30)"))
@@ -63,7 +65,10 @@ class TestParser(unittest.TestCase):
         stmt = parse(tokenize("create table T (Id int, Name text)"))
         self.assertIsInstance(stmt, CreateTable)
         self.assertEqual(stmt.name, "T")
-        self.assertEqual(stmt.columns, [("Id", "INT"), ("Name", "TEXT")])
+        self.assertEqual(
+            [(c.name, c.col_type) for c in stmt.columns],
+            [("Id", "INT"), ("Name", "TEXT")],
+        )
 
     def test_bad_create_raises(self):
         with self.assertRaises(SQLSyntaxError):

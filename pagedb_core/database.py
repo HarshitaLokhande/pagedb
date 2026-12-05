@@ -43,13 +43,21 @@ from pagedb_core.btree import BPlusTree, FreePageList
 from pagedb_core.errors import (
     DuplicateIndexError,
     DuplicateTableError,
+    NotNullError,
     SQLSyntaxError,
     TransactionError,
     TransactionTooLargeError,
+    UniqueViolationError,
     UnknownIndexError,
     UnknownTableError,
 )
-from pagedb_core.executor import IndexInfo, TableInfo, execute_statement
+from pagedb_core.executor import (
+    IndexInfo,
+    TableInfo,
+    _decode_full_row,
+    execute_statement,
+    unique_index_name,
+)
 from pagedb_core.file_lock import FileLock
 from pagedb_core.indexutil import (
     INDEX_PK_MAX,
@@ -59,19 +67,37 @@ from pagedb_core.indexutil import (
 )
 from pagedb_core.pager import MAX_TXN_DIRTY_PAGES, PAGE_SIZE, Pager
 from pagedb_core.parser import (
+    AlterTableAddColumn,
     Begin,
     Commit,
     CreateIndex,
     CreateTable,
     Delete,
     DropIndex,
+    DropTable,
     Insert,
+    LiteralValue,
     Rollback,
     Update,
     parse,
 )
-from pagedb_core.rowcodec import decode_row
+from pagedb_core.rowcodec import (
+    decode_default_value,
+    encode_default_value,
+)
 from pagedb_core.tokenizer import tokenize
+
+# Catalog column type tags (format version 7+).
+_TYPE_TAG = {"INT": 1, "TEXT": 2, "REAL": 3, "BOOLEAN": 4}
+_TAG_TYPE = {v: k for k, v in _TYPE_TAG.items()}
+
+# Per-column flags in the catalog.
+_FLAG_NOT_NULL = 1
+_FLAG_UNIQUE = 2
+_FLAG_HAS_DEFAULT = 4
+
+# Per-index flags.
+_IDX_FLAG_UNIQUE = 1
 
 # Catalog lives on a fixed page so we can find schemas after reopen.
 CATALOG_PAGE = 1
@@ -175,6 +201,8 @@ class Database:
                     index_trees=self.index_trees,
                     create_index_cb=self._create_index,
                     drop_index_cb=self._drop_index,
+                    drop_table_cb=self._drop_table,
+                    alter_table_cb=self._alter_table_add_column,
                 )
             except TransactionTooLargeError as exc:
                 # Undo every change since BEGIN so the DB stays consistent.
@@ -199,7 +227,16 @@ class Database:
             if (
                 isinstance(
                     stmt,
-                    (CreateTable, CreateIndex, DropIndex, Insert, Delete, Update),
+                    (
+                        CreateTable,
+                        CreateIndex,
+                        DropIndex,
+                        DropTable,
+                        AlterTableAddColumn,
+                        Insert,
+                        Delete,
+                        Update,
+                    ),
                 )
                 and not self.pager.in_transaction
             ):
@@ -266,17 +303,16 @@ class Database:
         # Snapshot catalog so ROLLBACK can restore table list + roots,
         # indexes, row counts (planner estimates), and free-list head.
         self._txn_tables = {
-            name: TableInfo(
-                info.name,
-                list(info.columns),
-                info.root_page,
-                info.row_count,
-            )
+            name: self._clone_table_info(info)
             for name, info in self.tables.items()
         }
         self._txn_indexes = {
             name: IndexInfo(
-                info.name, info.table, info.column, info.root_page
+                info.name,
+                info.table,
+                info.column,
+                info.root_page,
+                is_unique=info.is_unique,
             )
             for name, info in self.indexes.items()
         }
@@ -318,12 +354,7 @@ class Database:
         self.tables.clear()
         self.trees.clear()
         for name, info in self._txn_tables.items():
-            restored = TableInfo(
-                info.name,
-                list(info.columns),
-                info.root_page,
-                info.row_count,
-            )
+            restored = self._clone_table_info(info)
             self.tables[name] = restored
             # Re-attach trees at the old root so in-memory roots match disk.
             self.trees[name] = BPlusTree.attach(
@@ -333,12 +364,29 @@ class Database:
         self.index_trees.clear()
         for name, info in self._txn_indexes.items():
             restored_idx = IndexInfo(
-                info.name, info.table, info.column, info.root_page
+                info.name,
+                info.table,
+                info.column,
+                info.root_page,
+                is_unique=info.is_unique,
             )
             self.indexes[name] = restored_idx
             self.index_trees[name] = BPlusTree.attach(
                 self.pager, restored_idx.root_page, free_list=self.free_list
             )
+
+    @staticmethod
+    def _clone_table_info(info: TableInfo) -> TableInfo:
+        return TableInfo(
+            info.name,
+            list(info.columns),
+            info.root_page,
+            info.row_count,
+            schema_version=info.schema_version,
+            not_null=set(info.not_null),
+            unique_cols=set(info.unique_cols),
+            defaults=dict(info.defaults),
+        )
 
     # ------------------------------------------------------------------
     # CREATE TABLE / CREATE INDEX / DROP INDEX
@@ -351,18 +399,98 @@ class Database:
             )
         if not stmt.columns:
             raise SQLSyntaxError("CREATE TABLE needs at least one column")
-        if stmt.columns[0][1] != "INT":
+        if stmt.columns[0].col_type != "INT":
             raise SQLSyntaxError(
                 "First column must be INT (it is the primary key)"
             )
 
+        columns = [(c.name, c.col_type) for c in stmt.columns]
+        not_null = {c.name for c in stmt.columns if c.not_null}
+        not_null.add(stmt.columns[0].name)
+        unique_cols = {
+            c.name
+            for c in stmt.columns
+            if c.unique and c.name != stmt.columns[0].name
+        }
+        defaults: dict[str, LiteralValue] = {
+            c.name: c.default for c in stmt.columns if c.has_default
+        }
+
         tree = BPlusTree.create_new_tree(self.pager, free_list=self.free_list)
         info = TableInfo(
-            stmt.name, list(stmt.columns), tree.root, row_count=0
+            stmt.name,
+            columns,
+            tree.root,
+            row_count=0,
+            schema_version=1,
+            not_null=not_null,
+            unique_cols=unique_cols,
+            defaults=defaults,
         )
         self.tables[stmt.name] = info
         self.trees[stmt.name] = tree
+
+        # UNIQUE columns get an automatic secondary index.
+        for col in stmt.columns:
+            if col.unique and col.name != stmt.columns[0].name:
+                self._create_unique_index(stmt.name, col.name)
+
         self._write_catalog()
+
+    def _create_unique_index(self, table: str, column: str) -> None:
+        name = unique_index_name(table, column)
+        if name in self.indexes:
+            raise DuplicateIndexError(
+                f"Cannot create UNIQUE index {name!r}: name already exists"
+            )
+        self._build_index(
+            name=name,
+            table=table,
+            column=column,
+            is_unique=True,
+        )
+
+    def _build_index(
+        self,
+        name: str,
+        table: str,
+        column: str,
+        is_unique: bool,
+    ) -> None:
+        info = self.tables[table]
+        table_tree = self.trees[table]
+        for pk, _payload in table_tree.range_scan(-(2**63), 2**63 - 1):
+            if pk < 0 or pk > INDEX_PK_MAX:
+                raise SQLSyntaxError(
+                    f"Cannot create index {name!r}: table {table!r} "
+                    f"has primary key {pk} outside 0..{INDEX_PK_MAX} "
+                    f"(required when using secondary indexes)"
+                )
+
+        idx_tree = BPlusTree.create_new_tree(
+            self.pager, free_list=self.free_list
+        )
+        col_index = info.col_names.index(column)
+        seen: dict[LiteralValue, int] = {}
+        for pk, payload in table_tree.range_scan(-(2**63), 2**63 - 1):
+            full = _decode_full_row(info, pk, payload)
+            value = full[col_index]
+            if value is None:
+                continue
+            if is_unique:
+                if value in seen:
+                    raise UniqueViolationError(
+                        f"UNIQUE constraint failed on column {column!r} "
+                        f"of table {table!r}: value {value!r} already exists"
+                    )
+                seen[value] = pk
+            idx_tree.insert(make_index_key(value, pk), b"")
+
+        idx_info = IndexInfo(
+            name, table, column, idx_tree.root, is_unique=is_unique
+        )
+        self.indexes[name] = idx_info
+        self.index_trees[name] = idx_tree
 
     def _create_index(self, stmt: CreateIndex) -> None:
         if stmt.name in self.indexes:
@@ -382,38 +510,85 @@ class Database:
                 f"column {stmt.column!r}"
             )
 
-        table_tree = self.trees[stmt.table]
-        # Every existing PK must fit in the 31-bit index packing.
-        for pk, _payload in table_tree.range_scan(-(2**63), 2**63 - 1):
-            if pk < 0 or pk > INDEX_PK_MAX:
-                raise SQLSyntaxError(
-                    f"Cannot create index {stmt.name!r}: table {stmt.table!r} "
-                    f"has primary key {pk} outside 0..{INDEX_PK_MAX} "
-                    f"(required when using secondary indexes)"
-                )
-
-        idx_tree = BPlusTree.create_new_tree(
-            self.pager, free_list=self.free_list
+        self._build_index(
+            name=stmt.name,
+            table=stmt.table,
+            column=stmt.column,
+            is_unique=False,
         )
-        col_index = info.col_names.index(stmt.column)
-        for pk, payload in table_tree.range_scan(-(2**63), 2**63 - 1):
-            full = (pk, *decode_row(info.non_key_types, payload))
-            value = full[col_index]
-            idx_tree.insert(make_index_key(value, pk), b"")
-
-        idx_info = IndexInfo(stmt.name, stmt.table, stmt.column, idx_tree.root)
-        self.indexes[stmt.name] = idx_info
-        self.index_trees[stmt.name] = idx_tree
         self._write_catalog()
 
     def _drop_index(self, stmt: DropIndex) -> None:
         idx = self.indexes.get(stmt.name)
         if idx is None:
             raise UnknownIndexError(f"Unknown index: {stmt.name!r}")
+        if idx.is_unique:
+            raise SQLSyntaxError(
+                f"Cannot DROP INDEX {stmt.name!r}: it enforces a UNIQUE "
+                f"constraint (use DROP TABLE to remove the table)"
+            )
         tree = self.index_trees[stmt.name]
         tree.free_entire_tree()
         del self.indexes[stmt.name]
         del self.index_trees[stmt.name]
+        self._write_catalog()
+
+    def _drop_table(self, stmt: DropTable) -> None:
+        info = self.tables.get(stmt.name)
+        if info is None:
+            raise UnknownTableError(f"Unknown table: {stmt.name!r}")
+
+        # Free every secondary index on this table first (including UNIQUE).
+        for idx_name in list(self.indexes.keys()):
+            idx = self.indexes[idx_name]
+            if idx.table != stmt.name:
+                continue
+            self.index_trees[idx_name].free_entire_tree()
+            del self.indexes[idx_name]
+            del self.index_trees[idx_name]
+
+        self.trees[stmt.name].free_entire_tree()
+        del self.tables[stmt.name]
+        del self.trees[stmt.name]
+        self._write_catalog()
+
+    def _alter_table_add_column(self, stmt: AlterTableAddColumn) -> None:
+        info = self.tables.get(stmt.table)
+        if info is None:
+            raise UnknownTableError(f"Unknown table: {stmt.table!r}")
+        col = stmt.column
+        if col.name in info.col_names:
+            raise SQLSyntaxError(
+                f"Column {col.name!r} already exists in table {stmt.table!r}"
+            )
+
+        # NOT NULL without DEFAULT cannot fill existing rows.
+        if col.not_null and not col.has_default and info.row_count > 0:
+            raise NotNullError(
+                f"Cannot ADD COLUMN {col.name!r} NOT NULL without DEFAULT "
+                f"when table {stmt.table!r} already has rows"
+            )
+
+        # UNIQUE with a constant DEFAULT would collide across existing rows.
+        if col.unique and info.row_count > 1:
+            fill = col.default if col.has_default else None
+            if fill is not None:
+                raise UniqueViolationError(
+                    f"Cannot ADD COLUMN {col.name!r} UNIQUE with DEFAULT "
+                    f"{fill!r}: table {stmt.table!r} already has "
+                    f"{info.row_count} rows"
+                )
+
+        info.columns.append((col.name, col.col_type))
+        if col.not_null:
+            info.not_null.add(col.name)
+        if col.has_default:
+            info.defaults[col.name] = col.default
+        if col.unique:
+            info.unique_cols.add(col.name)
+            self._create_unique_index(stmt.table, col.name)
+
+        info.schema_version += 1
         self._write_catalog()
 
     def _sync_root(self, table_name: str) -> None:
@@ -439,23 +614,27 @@ class Database:
         """
         Serialize free-list head + every table schema + indexes into CATALOG_PAGE.
 
-        Layout (packed sequentially, format version 6+):
+        Layout (packed sequentially, format version 7+):
             magic           8 bytes   PGCAT001
             free_list_head  uint32    (0 = none)
             num_tables      uint16
             for each table:
-                root_page  uint32
-                row_count  uint32
-                name_len   uint8
-                name       bytes
-                num_cols   uint8
+                root_page       uint32
+                row_count       uint32
+                schema_version  uint32
+                name_len        uint8
+                name            bytes
+                num_cols        uint8
                 for each column:
-                    name_len  uint8
-                    name      bytes
-                    type      uint8   (1=INT, 2=TEXT)
+                    name_len    uint8
+                    name        bytes
+                    type        uint8   (1=INT, 2=TEXT, 3=REAL, 4=BOOLEAN)
+                    flags       uint8   (NOT NULL / UNIQUE / HAS_DEFAULT)
+                    [if HAS_DEFAULT: def_len uint16 + default bytes]
             num_indexes     uint16
             for each index:
                 root_page   uint32
+                flags       uint8   (bit0 = UNIQUE constraint index)
                 name_len    uint8
                 name        bytes
                 table_len   uint8
@@ -480,14 +659,15 @@ class Database:
             if len(name_bytes) > 255:
                 raise SQLSyntaxError(f"Table name too long: {name!r}")
 
-            # Need enough room for this table's fixed header at least.
-            needed = 4 + 4 + 1 + len(name_bytes) + 1
+            needed = 4 + 4 + 4 + 1 + len(name_bytes) + 1
             if offset + needed > PAGE_SIZE:
                 raise SQLSyntaxError("Catalog page is full")
 
             struct.pack_into("<I", buf, offset, info.root_page)
             offset += 4
             struct.pack_into("<I", buf, offset, info.row_count)
+            offset += 4
+            struct.pack_into("<I", buf, offset, info.schema_version)
             offset += 4
             buf[offset] = len(name_bytes)
             offset += 1
@@ -503,15 +683,39 @@ class Database:
                     raise SQLSyntaxError(
                         f"Column name too long: {col_name!r}"
                     )
-                if offset + 1 + len(col_bytes) + 1 > PAGE_SIZE:
+                flags = 0
+                if col_name in info.not_null:
+                    flags |= _FLAG_NOT_NULL
+                if col_name in info.unique_cols:
+                    flags |= _FLAG_UNIQUE
+                default_bytes = b""
+                if col_name in info.defaults:
+                    flags |= _FLAG_HAS_DEFAULT
+                    default_bytes = encode_default_value(
+                        col_type, info.defaults[col_name]
+                    )
+                if offset + 1 + len(col_bytes) + 1 + 1 + (
+                    2 + len(default_bytes) if default_bytes or (flags & _FLAG_HAS_DEFAULT) else 0
+                ) > PAGE_SIZE:
                     raise SQLSyntaxError("Catalog page is full")
                 buf[offset] = len(col_bytes)
                 offset += 1
                 buf[offset : offset + len(col_bytes)] = col_bytes
                 offset += len(col_bytes)
-                type_tag = 1 if col_type == "INT" else 2
+                type_tag = _TYPE_TAG.get(col_type)
+                if type_tag is None:
+                    raise SQLSyntaxError(f"Unknown column type {col_type!r}")
                 buf[offset] = type_tag
                 offset += 1
+                buf[offset] = flags
+                offset += 1
+                if flags & _FLAG_HAS_DEFAULT:
+                    if len(default_bytes) > 65535:
+                        raise SQLSyntaxError("DEFAULT value too long")
+                    struct.pack_into("<H", buf, offset, len(default_bytes))
+                    offset += 2
+                    buf[offset : offset + len(default_bytes)] = default_bytes
+                    offset += len(default_bytes)
 
         if offset + 2 > PAGE_SIZE:
             raise SQLSyntaxError("Catalog page is full")
@@ -529,12 +733,23 @@ class Database:
             ):
                 if len(raw) > 255:
                     raise SQLSyntaxError(f"{label} name too long")
-            needed = 4 + 1 + len(name_bytes) + 1 + len(table_bytes) + 1 + len(col_bytes)
+            needed = (
+                4
+                + 1
+                + 1
+                + len(name_bytes)
+                + 1
+                + len(table_bytes)
+                + 1
+                + len(col_bytes)
+            )
             if offset + needed > PAGE_SIZE:
                 raise SQLSyntaxError("Catalog page is full")
 
             struct.pack_into("<I", buf, offset, info.root_page)
             offset += 4
+            buf[offset] = _IDX_FLAG_UNIQUE if info.is_unique else 0
+            offset += 1
             buf[offset] = len(name_bytes)
             offset += 1
             buf[offset : offset + len(name_bytes)] = name_bytes
@@ -575,6 +790,8 @@ class Database:
             offset += 4
             (row_count,) = struct.unpack_from("<I", page, offset)
             offset += 4
+            (schema_version,) = struct.unpack_from("<I", page, offset)
+            offset += 4
 
             name_len = page[offset]
             offset += 1
@@ -584,6 +801,9 @@ class Database:
             num_cols = page[offset]
             offset += 1
             columns: list[tuple[str, str]] = []
+            not_null: set[str] = set()
+            unique_cols: set[str] = set()
+            defaults: dict[str, LiteralValue] = {}
             for _ in range(num_cols):
                 col_len = page[offset]
                 offset += 1
@@ -591,10 +811,35 @@ class Database:
                 offset += col_len
                 type_tag = page[offset]
                 offset += 1
-                col_type = "INT" if type_tag == 1 else "TEXT"
+                col_type = _TAG_TYPE.get(type_tag)
+                if col_type is None:
+                    raise SQLSyntaxError(
+                        f"Unknown column type tag {type_tag} in catalog"
+                    )
+                flags = page[offset]
+                offset += 1
                 columns.append((col_name, col_type))
+                if flags & _FLAG_NOT_NULL:
+                    not_null.add(col_name)
+                if flags & _FLAG_UNIQUE:
+                    unique_cols.add(col_name)
+                if flags & _FLAG_HAS_DEFAULT:
+                    (def_len,) = struct.unpack_from("<H", page, offset)
+                    offset += 2
+                    raw = page[offset : offset + def_len]
+                    offset += def_len
+                    defaults[col_name] = decode_default_value(col_type, raw)
 
-            info = TableInfo(name, columns, root_page, row_count)
+            info = TableInfo(
+                name,
+                columns,
+                root_page,
+                row_count,
+                schema_version=schema_version,
+                not_null=not_null,
+                unique_cols=unique_cols,
+                defaults=defaults,
+            )
             self.tables[name] = info
             self.trees[name] = BPlusTree.attach(
                 self.pager, root_page, free_list=self.free_list
@@ -609,6 +854,8 @@ class Database:
         for _ in range(num_indexes):
             (root_page,) = struct.unpack_from("<I", page, offset)
             offset += 4
+            flags = page[offset]
+            offset += 1
 
             name_len = page[offset]
             offset += 1
@@ -625,7 +872,13 @@ class Database:
             column = page[offset : offset + col_len].decode("utf-8")
             offset += col_len
 
-            idx = IndexInfo(name, table, column, root_page)
+            idx = IndexInfo(
+                name,
+                table,
+                column,
+                root_page,
+                is_unique=bool(flags & _IDX_FLAG_UNIQUE),
+            )
             self.indexes[name] = idx
             self.index_trees[name] = BPlusTree.attach(
                 self.pager, root_page, free_list=self.free_list

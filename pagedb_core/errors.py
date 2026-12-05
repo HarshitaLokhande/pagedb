@@ -52,3 +52,11 @@ class TransactionTooLargeError(PageDBError):
 
 class DatabaseLockedError(PageDBError):
     """Another process or connection already holds the single-writer lock."""
+
+
+class NotNullError(PageDBError):
+    """INSERT / UPDATE tried to put NULL into a NOT NULL column (or the PK)."""
+
+
+class UniqueViolationError(PageDBError):
+    """INSERT / UPDATE violated a UNIQUE constraint."""

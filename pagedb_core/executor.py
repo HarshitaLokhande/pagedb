@@ -10,8 +10,11 @@ what really runs.  After every access-path fetch, the full WHERE
 expression (when present) is re-checked on each row.
 
 Secondary indexes (Day 19) are maintained here on INSERT / UPDATE /
-DELETE; CREATE INDEX / DROP INDEX are handled via Database callbacks.
+DELETE; CREATE INDEX / DROP INDEX / DROP TABLE / ALTER TABLE are
+handled via Database callbacks.
 """
+
+from __future__ import annotations
 
 import re
 from typing import Any, Optional, Union
@@ -19,7 +22,9 @@ from typing import Any, Optional, Union
 from pagedb_core.btree import BPlusTree
 from pagedb_core.errors import (
     ColumnCountError,
+    NotNullError,
     SQLSyntaxError,
+    UniqueViolationError,
     UnknownTableError,
 )
 from pagedb_core.indexutil import (
@@ -29,6 +34,7 @@ from pagedb_core.indexutil import (
     pk_from_index_key,
 )
 from pagedb_core.parser import (
+    AlterTableAddColumn,
     AndWhere,
     Begin,
     BetweenWhere,
@@ -40,11 +46,15 @@ from pagedb_core.parser import (
     CreateTable,
     Delete,
     DropIndex,
+    DropTable,
     EqualWhere,
     Explain,
     InWhere,
     Insert,
+    IsNotNullWhere,
+    IsNullWhere,
     LikeWhere,
+    LiteralValue,
     NotWhere,
     RangeWhere,
     Rollback,
@@ -68,6 +78,11 @@ from pagedb_core.planner import (
 from pagedb_core.rowcodec import decode_row, encode_row
 
 
+def unique_index_name(table: str, column: str) -> str:
+    """Clear auto-name for a UNIQUE constraint secondary index."""
+    return f"uq_{table}_{column}"
+
+
 # In-memory description of one table (mirrors what the catalog stores).
 class TableInfo:
     def __init__(
@@ -76,14 +91,23 @@ class TableInfo:
         columns: list[tuple[str, str]],
         root_page: int,
         row_count: int = 0,
+        schema_version: int = 1,
+        not_null: Optional[set[str]] = None,
+        unique_cols: Optional[set[str]] = None,
+        defaults: Optional[dict[str, LiteralValue]] = None,
     ):
         self.name = name
-        self.columns = columns  # [(name, "INT"|"TEXT"), ...]
+        self.columns = columns  # [(name, type), ...]
         self.root_page = root_page
-        # Live row count — kept up to date by INSERT / DELETE and
-        # persisted in the catalog so EXPLAIN full-scan estimates work
-        # after reopen / rollback.
         self.row_count = row_count
+        self.schema_version = schema_version
+        # Column names that reject NULL (PK is always included).
+        self.not_null: set[str] = set(not_null or [])
+        if columns:
+            self.not_null.add(columns[0][0])
+        self.unique_cols: set[str] = set(unique_cols or [])
+        # Presence in this dict means the column has a DEFAULT (value may be NULL).
+        self.defaults: dict[str, LiteralValue] = dict(defaults or {})
 
     @property
     def col_names(self) -> list[str]:
@@ -101,6 +125,11 @@ class TableInfo:
     def non_key_types(self) -> list[str]:
         return self.col_types[1:]
 
+    def default_for(self, col_name: str) -> LiteralValue:
+        if col_name in self.defaults:
+            return self.defaults[col_name]
+        return None
+
 
 class IndexInfo:
     """In-memory description of one secondary index (mirrors the catalog)."""
@@ -111,11 +140,31 @@ class IndexInfo:
         table: str,
         column: str,
         root_page: int,
+        is_unique: bool = False,
     ):
         self.name = name
         self.table = table
         self.column = column
         self.root_page = root_page
+        self.is_unique = is_unique
+
+
+class _NullsFirst:
+    """Sort key helper: NULL sorts before every non-NULL value."""
+
+    __slots__ = ("val",)
+
+    def __init__(self, val: Any):
+        self.val = val
+
+    def __lt__(self, other: "_NullsFirst") -> bool:
+        if self.val is None and other.val is None:
+            return False
+        if self.val is None:
+            return True
+        if other.val is None:
+            return False
+        return self.val < other.val
 
 
 def execute_statement(
@@ -128,16 +177,14 @@ def execute_statement(
     index_trees: Optional[dict[str, BPlusTree]] = None,
     create_index_cb=None,
     drop_index_cb=None,
+    drop_table_cb=None,
+    alter_table_cb=None,
 ) -> Any:
     """
     Dispatch one statement.
 
-    create_table_cb(CreateTable) -> None
-        Database allocates a tree + writes the catalog.
-    sync_root_cb(table_name)
-        After inserts/deletes/updates, persist roots + row_count + indexes.
-    create_index_cb / drop_index_cb
-        Database allocates or frees an index tree and updates the catalog.
+    create_table_cb / create_index_cb / drop_index_cb / drop_table_cb /
+    alter_table_cb are Database hooks that own catalog + page allocation.
     """
     if indexes is None:
         indexes = {}
@@ -165,6 +212,23 @@ def execute_statement(
         drop_index_cb(stmt)
         return {"ok": True, "action": "drop_index", "index": stmt.name}
 
+    if isinstance(stmt, DropTable):
+        if drop_table_cb is None:
+            raise SQLSyntaxError("DROP TABLE is not wired up")
+        drop_table_cb(stmt)
+        return {"ok": True, "action": "drop_table", "table": stmt.name}
+
+    if isinstance(stmt, AlterTableAddColumn):
+        if alter_table_cb is None:
+            raise SQLSyntaxError("ALTER TABLE is not wired up")
+        alter_table_cb(stmt)
+        return {
+            "ok": True,
+            "action": "alter_table",
+            "table": stmt.table,
+            "column": stmt.column.name,
+        }
+
     if isinstance(stmt, Insert):
         return _exec_insert(
             stmt, tables, trees, sync_root_cb, indexes, index_trees
@@ -186,8 +250,6 @@ def execute_statement(
     if isinstance(stmt, Explain):
         return _exec_explain(stmt, tables, indexes)
 
-    # BEGIN / COMMIT / ROLLBACK are handled in Database.execute so the
-    # pager and catalog stay in sync.  Reaching here is a programming error.
     if isinstance(stmt, (Begin, Commit, Rollback)):
         raise SQLSyntaxError(
             f"{type(stmt).__name__} must be handled by Database.execute"
@@ -203,7 +265,6 @@ def _indexes_on_table(
 
 
 def _require_indexable_pk(pk: int, table_indexes: list[IndexInfo]) -> None:
-    """Secondary indexes pack the PK into 31 bits — refuse out-of-range PKs."""
     if not table_indexes:
         return
     if pk < 0 or pk > INDEX_PK_MAX:
@@ -217,12 +278,54 @@ def _row_column_value(info: TableInfo, full_row: tuple, column: str):
     return full_row[info.col_names.index(column)]
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_value_type(col_name: str, col_type: str, value: LiteralValue) -> None:
+    if value is None:
+        return
+    if col_type == "INT":
+        if not _is_int(value):
+            raise SQLSyntaxError(
+                f"Column {col_name!r} is INT, got {value!r}"
+            )
+    elif col_type == "TEXT":
+        if not isinstance(value, str):
+            raise SQLSyntaxError(
+                f"Column {col_name!r} is TEXT, got {value!r}"
+            )
+    elif col_type == "REAL":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SQLSyntaxError(
+                f"Column {col_name!r} is REAL, got {value!r}"
+            )
+    elif col_type == "BOOLEAN":
+        if not isinstance(value, bool):
+            raise SQLSyntaxError(
+                f"Column {col_name!r} is BOOLEAN, got {value!r}"
+            )
+    else:
+        raise SQLSyntaxError(f"Unknown column type {col_type!r}")
+
+
+def _coerce_stored(col_type: str, value: LiteralValue) -> LiteralValue:
+    """Normalize REAL so ints become floats on disk."""
+    if value is None:
+        return None
+    if col_type == "REAL" and _is_int(value):
+        return float(value)
+    return value
+
+
 def _index_insert(
     idx: IndexInfo,
     index_trees: dict[str, BPlusTree],
     value,
     pk: int,
 ) -> None:
+    if value is None:
+        return
     index_trees[idx.name].insert(make_index_key(value, pk), b"")
 
 
@@ -232,7 +335,70 @@ def _index_delete(
     value,
     pk: int,
 ) -> None:
+    if value is None:
+        return
     index_trees[idx.name].delete(make_index_key(value, pk))
+
+
+def _enforce_unique(
+    info: TableInfo,
+    trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    index_trees: dict[str, BPlusTree],
+    column: str,
+    value: LiteralValue,
+    exclude_pk: Optional[int],
+) -> None:
+    if value is None:
+        return
+    if column not in info.unique_cols and column != info.pk_name:
+        # Still check is_unique indexes (auto-created for UNIQUE).
+        pass
+    for idx in _indexes_on_table(indexes, info.name):
+        if not idx.is_unique or idx.column != column:
+            continue
+        tree = index_trees[idx.name]
+        low, high = index_key_range(value)
+        table_tree = trees[info.name]
+        col_index = info.col_names.index(column)
+        for key, _v in tree.range_scan(low, high):
+            pk = pk_from_index_key(key)
+            if exclude_pk is not None and pk == exclude_pk:
+                continue
+            raw = table_tree.search(pk)
+            if raw is None:
+                continue
+            row = _decode_full_row(info, pk, raw)
+            if row[col_index] == value:
+                raise UniqueViolationError(
+                    f"UNIQUE constraint failed on column {column!r} "
+                    f"of table {info.name!r}: value {value!r} already exists"
+                )
+        return
+
+    if column in info.unique_cols:
+        # Fallback full scan if index missing (should not happen).
+        table_tree = trees[info.name]
+        col_index = info.col_names.index(column)
+        for pk, raw in table_tree.range_scan(-(2**63), 2**63 - 1):
+            if exclude_pk is not None and pk == exclude_pk:
+                continue
+            row = _decode_full_row(info, pk, raw)
+            if row[col_index] == value:
+                raise UniqueViolationError(
+                    f"UNIQUE constraint failed on column {column!r} "
+                    f"of table {info.name!r}: value {value!r} already exists"
+                )
+
+
+def _enforce_not_null(
+    info: TableInfo, col_name: str, value: LiteralValue
+) -> None:
+    if value is None and col_name in info.not_null:
+        raise NotNullError(
+            f"NOT NULL constraint failed on column {col_name!r} "
+            f"of table {info.name!r}"
+        )
 
 
 def _get_table(
@@ -249,7 +415,6 @@ def _exec_explain(
     tables: dict[str, TableInfo],
     indexes: dict[str, IndexInfo],
 ) -> dict:
-    """Build a plan and return readable lines — do not touch any data."""
     plan = plan_statement(stmt.statement, tables, indexes)
     return {
         "ok": True,
@@ -262,14 +427,13 @@ def _exec_explain(
 def _normalize_insert_values(
     info: TableInfo,
     columns: Optional[list[str]],
-    values: list[Union[int, str]],
-) -> list[Union[int, str]]:
+    values: list[LiteralValue],
+) -> list[LiteralValue]:
     """
     Map one VALUES tuple into schema column order.
 
     With no column list, values must match the table width.
-    With a column list, it must be a permutation of every table column
-    (reordering only — there are no defaults / NULLs).
+    With a column list, omitted columns take DEFAULT or NULL.
     """
     if columns is None:
         if len(values) != len(info.columns):
@@ -277,7 +441,10 @@ def _normalize_insert_values(
                 f"Table {info.name!r} has {len(info.columns)} columns, "
                 f"but INSERT gave {len(values)} values"
             )
-        return list(values)
+        return [
+            _coerce_stored(t, v)
+            for (_, t), v in zip(info.columns, values)
+        ]
 
     if len(columns) != len(values):
         raise ColumnCountError(
@@ -291,45 +458,53 @@ def _normalize_insert_values(
             raise SQLSyntaxError(
                 f"Unknown column {col!r} in table {info.name!r}"
             )
-    if set(columns) != set(info.col_names):
-        missing = [c for c in info.col_names if c not in columns]
-        raise SQLSyntaxError(
-            f"INSERT column list must include every column; "
-            f"missing {missing}"
-        )
 
-    ordered: list[Union[int, str]] = [0] * len(info.columns)
-    name_to_i = {name: i for i, name in enumerate(info.col_names)}
-    for col, value in zip(columns, values):
-        ordered[name_to_i[col]] = value
+    provided = dict(zip(columns, values))
+    ordered: list[LiteralValue] = []
+    for col_name, col_type in info.columns:
+        if col_name in provided:
+            ordered.append(_coerce_stored(col_type, provided[col_name]))
+        elif col_name in info.defaults:
+            ordered.append(
+                _coerce_stored(col_type, info.defaults[col_name])
+            )
+        else:
+            ordered.append(None)
     return ordered
 
 
 def _insert_one_row(
     info: TableInfo,
     tree: BPlusTree,
-    values: list[Union[int, str]],
+    values: list[LiteralValue],
     table_indexes: list[IndexInfo],
     index_trees: dict[str, BPlusTree],
+    indexes: dict[str, IndexInfo],
+    trees: dict[str, BPlusTree],
     sync_root_cb,
 ) -> None:
-    # Type-check each value against the schema.
     for (col_name, col_type), value in zip(info.columns, values):
-        if col_type == "INT" and not isinstance(value, int):
-            raise SQLSyntaxError(
-                f"Column {col_name!r} is INT, got {value!r}"
-            )
-        if col_type == "TEXT" and not isinstance(value, str):
-            raise SQLSyntaxError(
-                f"Column {col_name!r} is TEXT, got {value!r}"
-            )
+        _check_value_type(col_name, col_type, value)
+        _enforce_not_null(info, col_name, value)
 
     pk = values[0]
+    if not _is_int(pk):
+        raise SQLSyntaxError(
+            f"Primary key {info.pk_name!r} must be INT, got {pk!r}"
+        )
     assert isinstance(pk, int)
     _require_indexable_pk(pk, table_indexes)
 
-    # B+ tree insert replaces an existing key; only bump the count for
-    # a brand-new primary key.  If replacing, drop old secondary keys first.
+    for col_name, value in zip(info.col_names, values):
+        if col_name == info.pk_name:
+            continue
+        if col_name in info.unique_cols or any(
+            i.is_unique and i.column == col_name for i in table_indexes
+        ):
+            _enforce_unique(
+                info, trees, indexes, index_trees, col_name, value, exclude_pk=pk
+            )
+
     old_payload = tree.search(pk)
     existed = old_payload is not None
     if existed:
@@ -368,7 +543,14 @@ def _exec_insert(
     for raw in rows:
         ordered = _normalize_insert_values(info, stmt.columns, raw)
         _insert_one_row(
-            info, tree, ordered, table_indexes, index_trees, sync_root_cb
+            info,
+            tree,
+            ordered,
+            table_indexes,
+            index_trees,
+            indexes,
+            trees,
+            sync_root_cb,
         )
 
     return {
@@ -390,7 +572,6 @@ def _exec_select(
     tree = trees[stmt.table]
     plan = plan_statement(stmt, tables, indexes)
 
-    # --- Aggregate shortcuts (no row scan) ---
     if plan.access_method == ROW_COUNT:
         return _aggregate_result(plan, [(info.row_count,)])
 
@@ -406,26 +587,22 @@ def _exec_select(
             return _aggregate_result(plan, [])
         return _aggregate_result(plan, [(entry[0],)])
 
-    # --- Fetch matching rows via the shared plan ---
     pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
 
-    # Aggregates over a scanned set (COUNT / MIN / MAX with WHERE, or
-    # MIN/MAX on a non-key column).
     if plan.aggregate is not None:
         return _exec_aggregate_over_pairs(plan, info, pairs)
 
     rows = [_decode_full_row(info, k, v) for k, v in pairs]
 
-    # ORDER BY: PK uses leaf order (reverse for DESC); others SORT.
-    # Sort/limit use full rows before projection so ORDER BY can use
-    # columns that are not in the SELECT list.
     if plan.order_by is not None:
         if plan.needs_sort:
             col_index = info.col_names.index(plan.order_by.column)
             reverse = plan.order_by.direction == "DESC"
-            rows.sort(key=lambda r: r[col_index], reverse=reverse)
+            rows.sort(
+                key=lambda r: _NullsFirst(r[col_index]),
+                reverse=reverse,
+            )
         elif plan.order_by.direction == "DESC":
-            # Already in ascending PK order from the B+ tree — flip it.
             rows.reverse()
 
     if plan.limit is not None:
@@ -446,12 +623,13 @@ def _exec_select(
 def _aggregate_column_label(plan: Plan) -> str:
     assert plan.aggregate is not None
     if plan.aggregate.func == "COUNT":
-        return "COUNT(*)"
+        if plan.aggregate.column is None:
+            return "COUNT(*)"
+        return f"COUNT({plan.aggregate.column})"
     return f"{plan.aggregate.func}({plan.aggregate.column})"
 
 
 def _aggregate_result(plan: Plan, rows: list[tuple]) -> dict:
-    """One-column aggregate result; honor LIMIT 0 by returning no rows."""
     if plan.limit is not None:
         rows = rows[: plan.limit]
     return {"columns": [_aggregate_column_label(plan)], "rows": rows}
@@ -462,21 +640,35 @@ def _exec_aggregate_over_pairs(
     info: TableInfo,
     pairs: list[tuple[int, bytes]],
 ) -> dict:
-    """Compute COUNT / MIN / MAX over already-fetched (key, value) pairs."""
     assert plan.aggregate is not None
     agg = plan.aggregate
 
     if agg.func == "COUNT":
-        return _aggregate_result(plan, [(len(pairs),)])
+        if agg.column is None:
+            return _aggregate_result(plan, [(len(pairs),)])
+        col_index = info.col_names.index(agg.column)
+        count = 0
+        for k, v in pairs:
+            val = _decode_full_row(info, k, v)[col_index]
+            if val is not None:
+                count += 1
+        return _aggregate_result(plan, [(count,)])
 
     if not pairs:
         return _aggregate_result(plan, [])
 
     assert agg.column is not None
     col_index = info.col_names.index(agg.column)
-    values = [
-        _decode_full_row(info, k, v)[col_index] for k, v in pairs
-    ]
+    values = []
+    for k, v in pairs:
+        val = _decode_full_row(info, k, v)[col_index]
+        if val is not None:
+            values.append(val)
+
+    # Rows matched but every value was NULL → SQL NULL.
+    if not values:
+        return _aggregate_result(plan, [(None,)])
+
     if agg.func == "MIN":
         return _aggregate_result(plan, [(min(values),)])
     if agg.func == "MAX":
@@ -493,18 +685,11 @@ def _exec_delete(
     indexes: dict[str, IndexInfo],
     index_trees: dict[str, BPlusTree],
 ) -> dict:
-    """
-    DELETE matching rows.
-
-    We collect keys first, then delete them.  That way a range/full scan
-    is not disturbed by pages changing under our feet mid-walk.
-    """
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
     table_indexes = _indexes_on_table(indexes, stmt.table)
     plan = plan_statement(stmt, tables, indexes)
 
-    # Snapshot matching (key, payload) before any mutation.
     pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
 
     deleted = 0
@@ -517,7 +702,6 @@ def _exec_delete(
         if tree.delete(key):
             deleted += 1
             info.row_count -= 1
-            # Root may shrink after a merge — keep the catalog honest.
             sync_root_cb(stmt.table)
 
     return {
@@ -536,19 +720,11 @@ def _exec_update(
     indexes: dict[str, IndexInfo],
     index_trees: dict[str, BPlusTree],
 ) -> dict:
-    """
-    UPDATE matching rows' non-key columns.
-
-    Collect matches first (same reason as DELETE), then rewrite each
-    row with tree.insert (upsert).  Changing the primary key is refused.
-    Indexed columns that change also update their secondary trees.
-    """
     info = _get_table(tables, stmt.table)
     tree = trees[stmt.table]
     table_indexes = _indexes_on_table(indexes, stmt.table)
     plan = plan_statement(stmt, tables, indexes)
 
-    # Refuse updating the primary key — keys identify rows in the tree.
     for col_name, _value in stmt.assignments:
         if col_name == info.pk_name:
             raise SQLSyntaxError(
@@ -559,34 +735,40 @@ def _exec_update(
                 f"Unknown column {col_name!r} in table {info.name!r}"
             )
 
-    # Type-check the new values against the schema.
     type_by_name = dict(info.columns)
+    coerced_assignments: list[tuple[str, LiteralValue]] = []
     for col_name, value in stmt.assignments:
         col_type = type_by_name[col_name]
-        if col_type == "INT" and not isinstance(value, int):
-            raise SQLSyntaxError(
-                f"Column {col_name!r} is INT, got {value!r}"
-            )
-        if col_type == "TEXT" and not isinstance(value, str):
-            raise SQLSyntaxError(
-                f"Column {col_name!r} is TEXT, got {value!r}"
-            )
+        _check_value_type(col_name, col_type, value)
+        coerced_assignments.append(
+            (col_name, _coerce_stored(col_type, value))
+        )
 
-    assignment_map = dict(stmt.assignments)
-
-    # Snapshot (key, old payload) before mutating — same plan as SELECT.
+    assignment_map = dict(coerced_assignments)
     pairs = _fetch_pairs(plan, info, tree, indexes, index_trees)
 
     updated = 0
     for key, old_payload in pairs:
         old_full = _decode_full_row(info, key, old_payload)
-        # Start from the current non-key values, then apply SET clauses.
-        values = list(decode_row(info.non_key_types, old_payload))
-        for col_name, new_value in stmt.assignments:
-            # Non-key columns are indices 1.. in col_names; values[] is 0-based
-            # over non-key columns only.
+        values = list(old_full[1:])
+        for col_name, new_value in coerced_assignments:
+            _enforce_not_null(info, col_name, new_value)
             col_index = info.col_names.index(col_name) - 1
             values[col_index] = new_value
+
+        for col_name, new_value in coerced_assignments:
+            if col_name in info.unique_cols or any(
+                i.is_unique and i.column == col_name for i in table_indexes
+            ):
+                _enforce_unique(
+                    info,
+                    trees,
+                    indexes,
+                    index_trees,
+                    col_name,
+                    new_value,
+                    exclude_pk=key,
+                )
 
         new_payload = encode_row(info.non_key_types, values)
         new_full = _decode_full_row(info, key, new_payload)
@@ -617,10 +799,9 @@ def _row_matches_filters(
     full_row: tuple,
     filters: list[EqualWhere],
 ) -> bool:
-    """True when every residual equality filter matches the decoded row."""
     for filt in filters:
         col_index = info.col_names.index(filt.column)
-        if full_row[col_index] != filt.value:
+        if not _sql_equals(full_row[col_index], filt.value):
             return False
     return True
 
@@ -638,51 +819,106 @@ def like_match(value: str, pattern: str) -> bool:
     return re.fullmatch("".join(parts), value) is not None
 
 
-def eval_where(
+def _promote(left: Any, right: Any) -> tuple[Any, Any]:
+    """INT/REAL promotion for comparisons."""
+    if left is None or right is None:
+        return left, right
+    if _is_int(left) and isinstance(right, float):
+        return float(left), right
+    if isinstance(left, float) and _is_int(right):
+        return left, float(right)
+    return left, right
+
+
+def _sql_equals(left: Any, right: Any) -> bool:
+    if left is None or right is None:
+        return False
+    left, right = _promote(left, right)
+    return left == right
+
+
+def _sql_compare(op: str, left: Any, right: Any) -> Optional[bool]:
+    """
+    Three-valued comparison: True / False / None (unknown).
+
+    Comparison with NULL is unknown.
+    """
+    if left is None or right is None:
+        return None
+    left, right = _promote(left, right)
+    if op == "=":
+        return left == right
+    if op in ("!=", "<>"):
+        return left != right
+    if op == "<":
+        return left < right
+    if op == "<=":
+        return left <= right
+    if op == ">":
+        return left > right
+    if op == ">=":
+        return left >= right
+    raise SQLSyntaxError(f"Unknown comparison operator {op!r}")
+
+
+def _tri_and(a: Optional[bool], b: Optional[bool]) -> Optional[bool]:
+    if a is False or b is False:
+        return False
+    if a is None or b is None:
+        return None
+    return True
+
+
+def _tri_or(a: Optional[bool], b: Optional[bool]) -> Optional[bool]:
+    if a is True or b is True:
+        return True
+    if a is None or b is None:
+        return None
+    return False
+
+
+def _tri_not(a: Optional[bool]) -> Optional[bool]:
+    if a is None:
+        return None
+    return not a
+
+
+def _eval_where_tri(
     expr: Optional[WhereExpr],
     col_names: list[str],
     row: tuple,
-) -> bool:
-    """
-    Evaluate a WHERE expression against one decoded row.
-
-    Comparisons are NULL-free (pagedb has no NULLs): INT and TEXT use
-    normal Python == / != / ordered compares.  LIKE is TEXT-only.
-    """
+) -> Optional[bool]:
     if expr is None:
         return True
 
     if isinstance(expr, EqualWhere):
-        return row[col_names.index(expr.column)] == expr.value
+        return _sql_compare(
+            "=", row[col_names.index(expr.column)], expr.value
+        )
 
     if isinstance(expr, CompareWhere):
-        left = row[col_names.index(expr.column)]
-        right = expr.value
-        if expr.op == "=":
-            return left == right
-        if expr.op in ("!=", "<>"):
-            return left != right
-        if expr.op == "<":
-            return left < right
-        if expr.op == "<=":
-            return left <= right
-        if expr.op == ">":
-            return left > right
-        if expr.op == ">=":
-            return left >= right
-        raise SQLSyntaxError(f"Unknown comparison operator {expr.op!r}")
+        return _sql_compare(
+            expr.op, row[col_names.index(expr.column)], expr.value
+        )
 
     if isinstance(expr, RangeWhere):
         val = row[col_names.index(expr.column)]
-        return expr.low <= val <= expr.high
+        low = _sql_compare(">=", val, expr.low)
+        high = _sql_compare("<=", val, expr.high)
+        return _tri_and(low, high)
 
     if isinstance(expr, AndWhere):
-        return all(
-            eval_where(c, col_names, row) for c in expr.conditions
-        )
+        result: Optional[bool] = True
+        for c in expr.conditions:
+            result = _tri_and(
+                result, _eval_where_tri(c, col_names, row)
+            )
+        return result
 
     if isinstance(expr, LikeWhere):
         val = row[col_names.index(expr.column)]
+        if val is None:
+            return None
         if not isinstance(val, str):
             raise SQLSyntaxError(
                 f"LIKE requires a TEXT column, got non-TEXT for "
@@ -691,23 +927,44 @@ def eval_where(
         return like_match(val, expr.pattern)
 
     if isinstance(expr, InWhere):
-        return row[col_names.index(expr.column)] in expr.values
+        val = row[col_names.index(expr.column)]
+        if val is None:
+            return None
+        for candidate in expr.values:
+            eq = _sql_compare("=", val, candidate)
+            if eq is True:
+                return True
+        # If any candidate was NULL, result is unknown when no match.
+        if any(c is None for c in expr.values):
+            return None
+        return False
 
     if isinstance(expr, BetweenWhere):
         val = row[col_names.index(expr.column)]
-        return expr.low <= val <= expr.high
+        return _tri_and(
+            _sql_compare(">=", val, expr.low),
+            _sql_compare("<=", val, expr.high),
+        )
+
+    if isinstance(expr, IsNullWhere):
+        return row[col_names.index(expr.column)] is None
+
+    if isinstance(expr, IsNotNullWhere):
+        return row[col_names.index(expr.column)] is not None
 
     if isinstance(expr, NotWhere):
-        return not eval_where(expr.expr, col_names, row)
+        return _tri_not(_eval_where_tri(expr.expr, col_names, row))
 
     if isinstance(expr, BoolAnd):
-        return eval_where(expr.left, col_names, row) and eval_where(
-            expr.right, col_names, row
+        return _tri_and(
+            _eval_where_tri(expr.left, col_names, row),
+            _eval_where_tri(expr.right, col_names, row),
         )
 
     if isinstance(expr, BoolOr):
-        return eval_where(expr.left, col_names, row) or eval_where(
-            expr.right, col_names, row
+        return _tri_or(
+            _eval_where_tri(expr.left, col_names, row),
+            _eval_where_tri(expr.right, col_names, row),
         )
 
     raise SQLSyntaxError(
@@ -715,17 +972,25 @@ def eval_where(
     )
 
 
+def eval_where(
+    expr: Optional[WhereExpr],
+    col_names: list[str],
+    row: tuple,
+) -> bool:
+    """
+    Evaluate a WHERE expression against one decoded row.
+
+    Only SQL TRUE keeps the row (unknown / false → not selected).
+    """
+    result = _eval_where_tri(expr, col_names, row)
+    return result is True
+
+
 def _apply_where_filter(
     info: TableInfo,
     pairs: list[tuple[int, bytes]],
     plan: Plan,
 ) -> list[tuple[int, bytes]]:
-    """
-    Re-check the full WHERE (or legacy residual equalities) on fetched rows.
-
-    Access methods may over-fetch (index hash collisions, PK point plus
-    extra AND terms, full scans).  The filter is the source of truth.
-    """
     if plan.where_filter is not None:
         matched: list[tuple[int, bytes]] = []
         for k, v in pairs:
@@ -737,13 +1002,12 @@ def _apply_where_filter(
     if not plan.filters and plan.condition is None:
         return pairs
 
-    # Legacy path: equality condition + residual EqualWhere filters.
     matched = []
     for k, v in pairs:
         row = _decode_full_row(info, k, v)
         if isinstance(plan.condition, EqualWhere):
             col_index = info.col_names.index(plan.condition.column)
-            if row[col_index] != plan.condition.value:
+            if not _sql_equals(row[col_index], plan.condition.value):
                 continue
         if not _row_matches_filters(info, row, plan.filters):
             continue
@@ -758,14 +1022,6 @@ def _fetch_pairs(
     indexes: Optional[dict[str, IndexInfo]] = None,
     index_trees: Optional[dict[str, BPlusTree]] = None,
 ) -> list[tuple[int, bytes]]:
-    """
-    Read (key, value) pairs using the plan's access method.
-
-    Maps PK_POINT_LOOKUP / PK_RANGE_SCAN / INDEX_LOOKUP / FULL_TABLE_SCAN
-    onto BPlusTree.search / range_scan / secondary index lookup, then
-    re-checks the full WHERE filter.  INDEX_LOOKUP also re-checks the
-    real column value so hash collisions never return wrong rows.
-    """
     if indexes is None:
         indexes = {}
     if index_trees is None:
@@ -789,6 +1045,9 @@ def _fetch_pairs(
     if plan.access_method == INDEX_LOOKUP:
         assert isinstance(plan.condition, EqualWhere)
         assert plan.index_name is not None
+        if plan.condition.value is None:
+            # NULL equality is unknown — no index hit.
+            return []
         if plan.index_name not in index_trees:
             raise SQLSyntaxError(
                 f"Unknown index for INDEX_LOOKUP: {plan.index_name!r}"
@@ -805,8 +1064,7 @@ def _fetch_pairs(
             if raw is None:
                 continue
             row = _decode_full_row(info, pk, raw)
-            # Hash collisions must never return wrong rows.
-            if row[col_index] != plan.condition.value:
+            if not _sql_equals(row[col_index], plan.condition.value):
                 continue
             pairs.append((pk, raw))
         return _apply_where_filter(info, pairs, plan)
@@ -821,5 +1079,11 @@ def _fetch_pairs(
 def _decode_full_row(
     info: TableInfo, key: int, value: bytes
 ) -> tuple:
-    rest = decode_row(info.non_key_types, value)
+    """
+    Decode a row, padding columns added by ALTER TABLE with DEFAULT / NULL.
+    """
+    rest = list(decode_row(info.non_key_types, value))
+    while len(rest) < len(info.non_key_types):
+        col_name = info.col_names[len(rest) + 1]
+        rest.append(info.default_for(col_name))
     return (key, *rest)

@@ -38,6 +38,8 @@ from pagedb_core.parser import (
     Delete,
     EqualWhere,
     InWhere,
+    IsNotNullWhere,
+    IsNullWhere,
     LikeWhere,
     NotWhere,
     OrderBy,
@@ -169,9 +171,18 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
                     f"Unknown column {agg.column!r} in table {info.name!r}"
                 )
 
+        # Validate COUNT(col) column name.
+        if agg.func == "COUNT" and agg.column is not None:
+            if agg.column not in info.col_names:
+                raise SQLSyntaxError(
+                    f"Unknown column {agg.column!r} in table {info.name!r}"
+                )
+
         # Fast paths: no WHERE, use catalog / leaf ends.
+        # COUNT(*) can use catalog row_count; COUNT(col) must scan
+        # (NULLs are skipped).
         if stmt.where is None:
-            if agg.func == "COUNT":
+            if agg.func == "COUNT" and agg.column is None:
                 return _with_select_extras(
                     Plan(
                         access_method=ROW_COUNT,
@@ -277,8 +288,8 @@ def _plan_for(
     # 1) PK equality among top-level AND parts.
     for part in conjuncts:
         eq = _equal_on(part, info.pk_name)
-        if eq is not None:
-            if not isinstance(eq.value, int):
+        if eq is not None and eq.value is not None:
+            if not isinstance(eq.value, int) or isinstance(eq.value, bool):
                 raise SQLSyntaxError(
                     f"Primary key {info.pk_name!r} comparisons need an INT"
                 )
@@ -314,12 +325,13 @@ def _plan_for(
         return _finish_range(info, pk_range, where)
 
     # 3) Secondary index equality among top-level AND parts.
+    # NULL equality is unknown — never use INDEX_LOOKUP for it.
     for part in conjuncts:
         for col in info.col_names:
             if col == info.pk_name:
                 continue
             eq = _equal_on(part, col)
-            if eq is None:
+            if eq is None or eq.value is None:
                 continue
             idx = _find_index_on_column(indexes, info.name, col)
             if idx is None:
@@ -407,7 +419,16 @@ def _validate_where_columns(info, expr: WhereExpr) -> None:
 
 
 def _where_columns(expr: WhereExpr) -> list[str]:
-    if isinstance(expr, (EqualWhere, CompareWhere, LikeWhere)):
+    if isinstance(
+        expr,
+        (
+            EqualWhere,
+            CompareWhere,
+            LikeWhere,
+            IsNullWhere,
+            IsNotNullWhere,
+        ),
+    ):
         return [expr.column]
     if isinstance(expr, (InWhere, BetweenWhere, RangeWhere)):
         return [expr.column]
@@ -569,10 +590,12 @@ def _plan_equalities(
                 f"Unknown column {cond.column!r} in table {info.name!r}"
             )
 
-    # 1) Primary-key equality wins over any index.
+    # 1) Primary-key equality wins over any index (NULL → unknown, skip).
     for i, cond in enumerate(conditions):
-        if cond.column == info.pk_name:
-            if not isinstance(cond.value, int):
+        if cond.column == info.pk_name and cond.value is not None:
+            if not isinstance(cond.value, int) or isinstance(
+                cond.value, bool
+            ):
                 raise SQLSyntaxError(
                     f"Primary key {info.pk_name!r} comparisons need an INT"
                 )
@@ -586,8 +609,10 @@ def _plan_equalities(
                 where_filter=full_where,
             )
 
-    # 2) Secondary index on any equality column.
+    # 2) Secondary index on any equality column (skip NULL).
     for i, cond in enumerate(conditions):
+        if cond.value is None:
+            continue
         idx = _find_index_on_column(indexes, info.name, cond.column)
         if idx is not None:
             residual = conditions[:i] + conditions[i + 1 :]
@@ -613,8 +638,14 @@ def _plan_equalities(
 
 
 def _format_one_equal(cond: EqualWhere) -> str:
+    if cond.value is None:
+        return f"{cond.column} = NULL"
     if isinstance(cond.value, str):
         return f"{cond.column} = '{cond.value}'"
+    if cond.value is True:
+        return f"{cond.column} = TRUE"
+    if cond.value is False:
+        return f"{cond.column} = FALSE"
     return f"{cond.column} = {cond.value}"
 
 

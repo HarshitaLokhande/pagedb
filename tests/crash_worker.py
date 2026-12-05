@@ -22,6 +22,10 @@ after_wal_commit  — BEGIN + INSERT + COMMIT, but PAGEDB_CRASH_AT tells
 torn_wal          — After some durable rows exist, set PAGEDB_CRASH_AT
                     so the next WAL append writes only half a record and
                     exits.  Recovery must ignore the torn tail.
+after_drop_table  — CREATE two tables, DROP one (autocommit), hard-exit.
+                    Dropped table must stay gone; other table survives.
+mid_drop_table    — BEGIN, DROP TABLE, hard-exit before COMMIT.
+                    Uncommitted DROP must be undone on reopen.
 """
 
 from __future__ import annotations
@@ -101,11 +105,34 @@ def run_torn_wal(db_path: str) -> None:
     sys.exit(2)
 
 
+def run_after_drop_table(db_path: str) -> None:
+    """Crash after a durable DROP TABLE (and a surviving sibling table)."""
+    db = Database(db_path)
+    db.execute("CREATE TABLE keep (id INT, name TEXT)")
+    db.execute("INSERT INTO keep VALUES (1, 'ok')")
+    db.execute("CREATE TABLE doomed (id INT, name TEXT)")
+    db.execute("INSERT INTO doomed VALUES (1, 'x')")
+    db.execute("DROP TABLE doomed")
+    _die()
+
+
+def run_mid_drop_table(db_path: str) -> None:
+    """Crash inside an open transaction that DROPs a table (no COMMIT)."""
+    db = Database(db_path)
+    db.execute("CREATE TABLE doomed (id INT, name TEXT)")
+    db.execute("INSERT INTO doomed VALUES (1, 'x')")
+    db.execute("BEGIN")
+    db.execute("DROP TABLE doomed")
+    _die()
+
+
 _HANDLERS = {
     "after_autocommit": run_after_autocommit,
     "mid_transaction": run_mid_transaction,
     "after_wal_commit": run_after_wal_commit,
     "torn_wal": run_torn_wal,
+    "after_drop_table": run_after_drop_table,
+    "mid_drop_table": run_mid_drop_table,
 }
 
 

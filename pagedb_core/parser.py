@@ -3,13 +3,15 @@ parser.py — turn a token list into a simple statement object.
 
 Supported shapes (keywords already uppercased by the tokenizer):
 
-    CREATE TABLE name (col TYPE, ...)
+    CREATE TABLE name (col TYPE [constraints], ...)
     CREATE INDEX name ON table (column)
+    DROP TABLE name
     DROP INDEX name
+    ALTER TABLE name ADD COLUMN col TYPE [constraints]
     INSERT INTO name [(col, ...)] VALUES (v1, ...), (v2, ...), ...
     SELECT * | col [AS alias], ... FROM name
     SELECT * FROM name WHERE <expr>
-    SELECT COUNT(*) / MIN(col) / MAX(col) FROM name [WHERE ...]
+    SELECT COUNT(*) / COUNT(col) / MIN(col) / MAX(col) FROM name [WHERE ...]
     SELECT ... [WHERE ...] [ORDER BY col [ASC|DESC]] [LIMIT n]
     DELETE FROM name WHERE ...
     UPDATE name SET col = value [, ...] WHERE ...
@@ -18,10 +20,11 @@ Supported shapes (keywords already uppercased by the tokenizer):
     COMMIT
     ROLLBACK
 
-WHERE expressions support = != <> < <= > >=, AND, OR, NOT, parentheses,
-IN (list), BETWEEN a AND b, and LIKE with % / _ on TEXT.  Precedence:
-NOT, then AND, then OR.  Simple legacy shapes still canonicalize to
-EqualWhere / RangeWhere / AndWhere so older planner tests keep working.
+WHERE expressions support = != <> < <= > >=, IS NULL / IS NOT NULL,
+AND, OR, NOT, parentheses, IN (list), BETWEEN a AND b, and LIKE with
+% / _ on TEXT.  Precedence: NOT, then AND, then OR.  Simple legacy
+shapes still canonicalize to EqualWhere / RangeWhere / AndWhere so
+older planner tests keep working.
 """
 
 from dataclasses import dataclass, field
@@ -30,6 +33,9 @@ from typing import Optional, Union
 from pagedb_core.errors import SQLSyntaxError
 from pagedb_core.tokenizer import Token
 
+# SQL literal values we can put in rows / defaults / WHERE.
+LiteralValue = Union[None, int, float, str, bool]
+
 
 # ---------------------------------------------------------------------------
 # Statement / clause objects
@@ -37,9 +43,21 @@ from pagedb_core.tokenizer import Token
 
 
 @dataclass
+class ColumnDef:
+    """One column in CREATE TABLE / ALTER TABLE ADD COLUMN."""
+
+    name: str
+    col_type: str  # INT | TEXT | REAL | BOOLEAN
+    not_null: bool = False
+    unique: bool = False
+    has_default: bool = False
+    default: LiteralValue = None
+
+
+@dataclass
 class CreateTable:
     name: str
-    columns: list[tuple[str, str]]  # [(col_name, "INT"|"TEXT"), ...]
+    columns: list[ColumnDef]
 
 
 @dataclass
@@ -59,6 +77,21 @@ class DropIndex:
 
 
 @dataclass
+class DropTable:
+    """DROP TABLE name."""
+
+    name: str
+
+
+@dataclass
+class AlterTableAddColumn:
+    """ALTER TABLE name ADD COLUMN col TYPE [constraints]."""
+
+    table: str
+    column: ColumnDef
+
+
+@dataclass
 class Insert:
     """
     INSERT INTO table [(cols)] VALUES (...), (...), ...
@@ -68,15 +101,15 @@ class Insert:
     """
 
     table: str
-    values: list[Union[int, str]]
+    values: list[LiteralValue]
     columns: Optional[list[str]] = None
-    rows: list[list[Union[int, str]]] = field(default_factory=list)
+    rows: list[list[LiteralValue]] = field(default_factory=list)
 
 
 @dataclass
 class EqualWhere:
     column: str
-    value: Union[int, str]
+    value: LiteralValue
 
 
 @dataclass
@@ -99,7 +132,7 @@ class CompareWhere:
 
     column: str
     op: str  # = != <> < <= > >=
-    value: Union[int, str]
+    value: LiteralValue
 
 
 @dataclass
@@ -111,14 +144,24 @@ class LikeWhere:
 @dataclass
 class InWhere:
     column: str
-    values: list[Union[int, str]]
+    values: list[LiteralValue]
 
 
 @dataclass
 class BetweenWhere:
     column: str
-    low: Union[int, str]
-    high: Union[int, str]
+    low: LiteralValue
+    high: LiteralValue
+
+
+@dataclass
+class IsNullWhere:
+    column: str
+
+
+@dataclass
+class IsNotNullWhere:
+    column: str
 
 
 @dataclass
@@ -151,8 +194,8 @@ class Aggregate:
     """
     One aggregate in the SELECT list.
 
-    COUNT uses column=None (meaning COUNT(*)).
-    MIN / MAX use column=<col name>.
+    COUNT(*) uses column=None.
+    COUNT(col) / MIN / MAX use column=<col name>.
     """
 
     func: str  # "COUNT" | "MIN" | "MAX"
@@ -168,6 +211,8 @@ WhereExpr = Union[
     LikeWhere,
     InWhere,
     BetweenWhere,
+    IsNullWhere,
+    IsNotNullWhere,
     NotWhere,
     BoolAnd,
     BoolOr,
@@ -202,7 +247,7 @@ class Update:
     """UPDATE table SET col = val [, ...] WHERE ... — where is required."""
 
     table: str
-    assignments: list[tuple[str, Union[int, str]]]  # [(col, value), ...]
+    assignments: list[tuple[str, LiteralValue]]  # [(col, value), ...]
     where: WhereClause
 
 
@@ -236,6 +281,8 @@ Statement = Union[
     CreateTable,
     CreateIndex,
     DropIndex,
+    DropTable,
+    AlterTableAddColumn,
     Insert,
     Select,
     Delete,
@@ -305,6 +352,8 @@ def parse(tokens: list[Token]) -> Statement:
         stmt = _parse_create(cur)
     elif first.kind == "KEYWORD" and first.value == "DROP":
         stmt = _parse_drop(cur)
+    elif first.kind == "KEYWORD" and first.value == "ALTER":
+        stmt = _parse_alter(cur)
     elif first.kind == "KEYWORD" and first.value == "INSERT":
         stmt = _parse_insert(cur)
     elif first.kind == "KEYWORD" and first.value == "SELECT":
@@ -323,8 +372,8 @@ def parse(tokens: list[Token]) -> Statement:
         stmt = _parse_rollback(cur)
     else:
         raise SQLSyntaxError(
-            f"Statement must start with CREATE, DROP, INSERT, SELECT, "
-            f"DELETE, UPDATE, EXPLAIN, BEGIN, COMMIT, or ROLLBACK, "
+            f"Statement must start with CREATE, DROP, ALTER, INSERT, "
+            f"SELECT, DELETE, UPDATE, EXPLAIN, BEGIN, COMMIT, or ROLLBACK, "
             f"got {first.value!r}"
         )
 
@@ -385,23 +434,51 @@ def _parse_create(cur: _Cursor) -> Union[CreateTable, CreateIndex]:
     return _parse_create_table(cur)
 
 
+_COLUMN_TYPES = ("INT", "TEXT", "REAL", "BOOLEAN")
+
+
+def _parse_column_def(cur: _Cursor) -> ColumnDef:
+    """Parse `name TYPE [NOT NULL] [UNIQUE] [DEFAULT literal]` (any order)."""
+    col_name = cur.expect("IDENT").value
+    assert isinstance(col_name, str)
+    type_tok = cur.next()
+    if type_tok.kind != "KEYWORD" or type_tok.value not in _COLUMN_TYPES:
+        raise SQLSyntaxError(
+            f"Expected column type INT, TEXT, REAL, or BOOLEAN, "
+            f"got {type_tok.value!r}"
+        )
+    col = ColumnDef(name=col_name, col_type=type_tok.value)
+
+    while True:
+        nxt = cur.peek()
+        if nxt is None or nxt.kind != "KEYWORD":
+            break
+        if nxt.value == "NOT":
+            cur.expect_keyword("NOT")
+            cur.expect_keyword("NULL")
+            col.not_null = True
+        elif nxt.value == "UNIQUE":
+            cur.expect_keyword("UNIQUE")
+            col.unique = True
+        elif nxt.value == "DEFAULT":
+            cur.expect_keyword("DEFAULT")
+            col.has_default = True
+            col.default = _parse_literal(cur)
+        else:
+            break
+    return col
+
+
 def _parse_create_table(cur: _Cursor) -> CreateTable:
     cur.expect_keyword("TABLE")
     name = cur.expect("IDENT").value
     assert isinstance(name, str)
 
     cur.expect("LPAREN")
-    columns: list[tuple[str, str]] = []
+    columns: list[ColumnDef] = []
 
     while True:
-        col_name = cur.expect("IDENT").value
-        assert isinstance(col_name, str)
-        type_tok = cur.next()
-        if type_tok.kind != "KEYWORD" or type_tok.value not in ("INT", "TEXT"):
-            raise SQLSyntaxError(
-                f"Expected column type INT or TEXT, got {type_tok.value!r}"
-            )
-        columns.append((col_name, type_tok.value))
+        columns.append(_parse_column_def(cur))
 
         nxt = cur.peek()
         if nxt is not None and nxt.kind == "COMMA":
@@ -414,11 +491,17 @@ def _parse_create_table(cur: _Cursor) -> CreateTable:
     if not columns:
         raise SQLSyntaxError("CREATE TABLE needs at least one column")
 
+    names = [c.name for c in columns]
+    if len(set(names)) != len(names):
+        raise SQLSyntaxError("CREATE TABLE has duplicate column names")
+
     # Design rule: first column is the integer primary key.
-    if columns[0][1] != "INT":
+    if columns[0].col_type != "INT":
         raise SQLSyntaxError(
             "First column must be INT (it is the primary key)"
         )
+    # Primary key is implicitly NOT NULL + unique.
+    columns[0].not_null = True
 
     return CreateTable(name=name, columns=columns)
 
@@ -438,13 +521,31 @@ def _parse_create_index(cur: _Cursor) -> CreateIndex:
     return CreateIndex(name=name, table=table, column=column)
 
 
-def _parse_drop(cur: _Cursor) -> DropIndex:
-    """DROP INDEX name"""
+def _parse_drop(cur: _Cursor) -> Union[DropIndex, DropTable]:
+    """DROP INDEX name | DROP TABLE name"""
     cur.expect_keyword("DROP")
+    nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "TABLE":
+        cur.expect_keyword("TABLE")
+        name = cur.expect("IDENT").value
+        assert isinstance(name, str)
+        return DropTable(name=name)
     cur.expect_keyword("INDEX")
     name = cur.expect("IDENT").value
     assert isinstance(name, str)
     return DropIndex(name=name)
+
+
+def _parse_alter(cur: _Cursor) -> AlterTableAddColumn:
+    """ALTER TABLE name ADD COLUMN col TYPE [constraints]"""
+    cur.expect_keyword("ALTER")
+    cur.expect_keyword("TABLE")
+    table = cur.expect("IDENT").value
+    assert isinstance(table, str)
+    cur.expect_keyword("ADD")
+    cur.expect_keyword("COLUMN")
+    column = _parse_column_def(cur)
+    return AlterTableAddColumn(table=table, column=column)
 
 
 def _parse_insert(cur: _Cursor) -> Insert:
@@ -472,10 +573,10 @@ def _parse_insert(cur: _Cursor) -> Insert:
             raise SQLSyntaxError("INSERT column list cannot be empty")
 
     cur.expect_keyword("VALUES")
-    rows: list[list[Union[int, str]]] = []
+    rows: list[list[LiteralValue]] = []
     while True:
         cur.expect("LPAREN")
-        values: list[Union[int, str]] = []
+        values: list[LiteralValue] = []
         while True:
             values.append(_parse_literal(cur))
             nxt = cur.peek()
@@ -603,16 +704,22 @@ def _parse_select_list(
 
 
 def _parse_aggregate(cur: _Cursor) -> Aggregate:
-    """Parse COUNT(*) | MIN(col) | MAX(col)."""
+    """Parse COUNT(*) | COUNT(col) | MIN(col) | MAX(col)."""
     func_tok = cur.next()
     assert func_tok.kind == "KEYWORD"
     func = func_tok.value
     cur.expect("LPAREN")
 
     if func == "COUNT":
-        cur.expect("STAR")
+        nxt = cur.peek()
+        if nxt is not None and nxt.kind == "STAR":
+            cur.expect("STAR")
+            cur.expect("RPAREN")
+            return Aggregate(func="COUNT", column=None)
+        col = cur.expect("IDENT").value
+        assert isinstance(col, str)
         cur.expect("RPAREN")
-        return Aggregate(func="COUNT", column=None)
+        return Aggregate(func="COUNT", column=col)
 
     # MIN / MAX need a column name.
     col = cur.expect("IDENT").value
@@ -675,7 +782,7 @@ def _parse_update(cur: _Cursor) -> Update:
     assert isinstance(table, str)
 
     cur.expect_keyword("SET")
-    assignments: list[tuple[str, Union[int, str]]] = []
+    assignments: list[tuple[str, LiteralValue]] = []
     while True:
         col = cur.expect("IDENT").value
         assert isinstance(col, str)
@@ -754,6 +861,15 @@ def _parse_predicate(cur: _Cursor) -> WhereExpr:
     assert isinstance(col, str)
 
     nxt = cur.peek()
+    if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "IS":
+        cur.expect_keyword("IS")
+        nxt2 = cur.peek()
+        if nxt2 is not None and nxt2.kind == "KEYWORD" and nxt2.value == "NOT":
+            cur.expect_keyword("NOT")
+            cur.expect_keyword("NULL")
+            return IsNotNullWhere(column=col)
+        cur.expect_keyword("NULL")
+        return IsNullWhere(column=col)
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "IN":
         return _parse_in(cur, col)
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "BETWEEN":
@@ -775,7 +891,7 @@ def _parse_predicate(cur: _Cursor) -> WhereExpr:
 def _parse_in(cur: _Cursor, col: str) -> InWhere:
     cur.expect_keyword("IN")
     cur.expect("LPAREN")
-    values: list[Union[int, str]] = []
+    values: list[LiteralValue] = []
     while True:
         values.append(_parse_literal(cur))
         nxt = cur.peek()
@@ -880,16 +996,26 @@ def _try_classic_range(
     )
 
 
-def _parse_literal(cur: _Cursor) -> Union[int, str]:
+def _parse_literal(cur: _Cursor) -> LiteralValue:
     tok = cur.next()
     if tok.kind == "NUMBER":
         assert isinstance(tok.value, int)
         return tok.value
+    if tok.kind == "FLOAT":
+        assert isinstance(tok.value, float)
+        return tok.value
     if tok.kind == "STRING":
         assert isinstance(tok.value, str)
         return tok.value
+    if tok.kind == "KEYWORD" and tok.value == "NULL":
+        return None
+    if tok.kind == "KEYWORD" and tok.value == "TRUE":
+        return True
+    if tok.kind == "KEYWORD" and tok.value == "FALSE":
+        return False
     raise SQLSyntaxError(
-        f"Expected number or string literal, got {tok.kind}({tok.value!r})"
+        f"Expected literal (number, string, NULL, TRUE, FALSE), "
+        f"got {tok.kind}({tok.value!r})"
     )
 
 
@@ -918,6 +1044,10 @@ def format_where_expr(expr: Optional[WhereExpr]) -> str:
             f"{expr.column} BETWEEN {_format_lit(expr.low)} "
             f"AND {_format_lit(expr.high)}"
         )
+    if isinstance(expr, IsNullWhere):
+        return f"{expr.column} IS NULL"
+    if isinstance(expr, IsNotNullWhere):
+        return f"{expr.column} IS NOT NULL"
     if isinstance(expr, NotWhere):
         inner = format_where_expr(expr.expr)
         if isinstance(expr.expr, (BoolAnd, BoolOr)):
@@ -936,9 +1066,15 @@ def format_where_expr(expr: Optional[WhereExpr]) -> str:
     return str(expr)
 
 
-def _format_lit(value: Union[int, str]) -> str:
+def _format_lit(value: LiteralValue) -> str:
+    if value is None:
+        return "NULL"
     if isinstance(value, str):
         return f"'{value}'"
+    if value is True:
+        return "TRUE"
+    if value is False:
+        return "FALSE"
     return str(value)
 
 

@@ -13,15 +13,23 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
   borrow/merge; byte-based leaf splits; `export_structure()` for the UI
 - **Variable-length records** — slot-directory leaves; values up to 1,000
   bytes (tiny rows pack denser than the old fixed-slot layout)
-- **SQL** — `CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`,
-  `CREATE INDEX` / `DROP INDEX`, `BEGIN` / `COMMIT` / `ROLLBACK`, `EXPLAIN`
-- **SELECT extras** — column lists and `AS` aliases, `ORDER BY` (ASC/DESC),
-  `LIMIT`, aggregates (`COUNT(*)`, `MIN`, `MAX`)
-- **INSERT extras** — optional column list (reorder), multi-row `VALUES`
-  (atomic: all rows or none, including in autocommit)
-- **WHERE expressions** — `= != <> < <= > >=`, `AND` / `OR` / `NOT`,
-  parentheses, `IN`, `BETWEEN`, `LIKE` (`%` / `_` on TEXT); same WHERE
-  for `SELECT` / `UPDATE` / `DELETE`
+- **SQL** — `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ADD COLUMN`,
+  `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `CREATE INDEX` / `DROP INDEX`,
+  `BEGIN` / `COMMIT` / `ROLLBACK`, `EXPLAIN`
+- **Types** — `INT`, `TEXT`, `REAL`, `BOOLEAN`, plus `NULL` with
+  `IS NULL` / `IS NOT NULL` and SQL-style unknown comparisons
+- **Constraints** — `NOT NULL`, `DEFAULT <literal>`, `UNIQUE` (auto
+  secondary index `uq_table_column`); PK is implicitly NOT NULL + unique
+- **SELECT extras** — column lists and `AS` aliases, `ORDER BY` (ASC/DESC,
+  NULLs first for ASC), `LIMIT`, aggregates (`COUNT(*)` / `COUNT(col)`,
+  `MIN`, `MAX`; `COUNT(col)` / `MIN` / `MAX` ignore NULL)
+- **INSERT extras** — optional column list (reorder / omit with DEFAULT
+  or NULL), multi-row `VALUES` (atomic: all rows or none, including in
+  autocommit)
+- **WHERE expressions** — `= != <> < <= > >=`, `IS NULL` / `IS NOT NULL`,
+  `AND` / `OR` / `NOT`, parentheses, `IN`, `BETWEEN`, `LIKE` (`%` / `_`
+  on TEXT); INT↔REAL promotion in comparisons; same WHERE for
+  `SELECT` / `UPDATE` / `DELETE`
 - **Secondary indexes** — hash+PK packed keys in a separate B+ tree per
   indexed column; equality `INDEX_LOOKUP` with collision re-check
 - **WAL** — log pages before writing the main file; redo on open; one
@@ -77,7 +85,7 @@ log (WAL) for crash recovery. The goal is to show how these pieces fit together
 |-------|------|
 | **CLI** | Interactive SQL shell |
 | **Web UI** | Single-page Flask UI: run SQL, show results / EXPLAIN, draw the B+ tree as SVG, theme picker |
-| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `CREATE INDEX` / `DROP INDEX` / `INSERT` (column list / multi-row) / `SELECT` (columns / aliases / `ORDER BY` / `LIMIT` / aggregates) / `DELETE` / `UPDATE` / full `WHERE` / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Database / SQL** | Tokenize, parse, plan, and run `CREATE` / `DROP TABLE` / `ALTER TABLE ADD COLUMN` / `CREATE INDEX` / `DROP INDEX` / `INSERT` (column list / defaults / multi-row) / `SELECT` (columns / aliases / `ORDER BY` / `LIMIT` / aggregates) / `DELETE` / `UPDATE` / full `WHERE` (incl. NULL) / `EXPLAIN` / `BEGIN` / `COMMIT` / `ROLLBACK` |
 | **Planner** | Rule-based access path (PK / index when a top-level AND allows it); powers `EXPLAIN` and the executor |
 | **Secondary indexes** | Hash+PK packed keys in a separate B+ tree per indexed column; equality `INDEX_LOOKUP` with collision re-check (PK must fit in 31 bits) |
 | **B+ tree** | Primary-key index; variable-length leaf records; point lookup, range scan, byte-based leaf splits, delete with borrow/merge |
@@ -205,10 +213,11 @@ python -m pytest -m "not slow"
 python -m pytest
 ```
 
-**287** tests in total; **13** are marked `@pytest.mark.slow`
+**354** tests in total; **15** are marked `@pytest.mark.slow`
 (randomized B+ tree stress, free-page reuse under load, large
-index-vs-scan comparisons), so the quick suite runs **274**. That quick
-suite is what you want for day-to-day checks.
+index-vs-scan comparisons, NULL-aware reference checks), so the quick
+suite runs **339**. That quick suite is what you want for day-to-day
+checks.
 
 What the suite covers:
 
@@ -293,35 +302,41 @@ keys/leaf). Mixed sizes use more pages when payloads grow past the old
 
 - **Integer keys only** — the first column must be `INT` and is the B+ tree key.
 - **No JOINs, GROUP BY, SUM/AVG, or nested queries** — the SQL surface is
-  intentionally small (`COUNT(*)` / `MIN` / `MAX` only for aggregates).
+  intentionally small (`COUNT(*)` / `COUNT(col)` / `MIN` / `MAX` only for
+  aggregates).
 - **Rule-based planner only** — no cost model. Top-level `AND` can still
   pick `PK_POINT_LOOKUP` / `PK_RANGE_SCAN` / `INDEX_LOOKUP`; `OR` / `NOT`
   at the top force a full scan with the whole predicate as a filter. The
   executor always re-checks the full `WHERE`. Secondary indexes support
-  **equality only** for the access path; PK ranges come from
+  **equality only** for the access path (not NULL); PK ranges come from
   `< <= > >= BETWEEN`. Index estimates use a fixed fraction of
   `row_count`. Range estimates are the inclusive key window
   (`high - low + 1`), not a histogram of actual matches. When a table has a
   secondary index, primary keys must fit in **31 bits** (`0 .. 2**31-1`).
-- **No NULLs / defaults** — comparisons are NULL-free; an INSERT column
-  list must name every table column (reorder only).
+- **ALTER is ADD COLUMN only** — no DROP COLUMN / RENAME. Existing rows keep
+  their stored column count; new columns read as DEFAULT or NULL without a
+  full rewrite. `UNIQUE` / `NOT NULL` on ADD are checked against existing
+  rows (a non-NULL DEFAULT on UNIQUE fails if the table already has more
+  than one row).
 - **Variable-length values, 1,000-byte cap** — leaf pages pack records with a
   slot directory (key + offset + length) and payloads growing from the end of
   the page. Values may be any length up to `MAX_VALUE_SIZE` (1,000 bytes);
   tiny values pack more tightly than the old fixed-slot layout. Leaves
   split/merge by *bytes used*, not by key count. A single TEXT field is
-  capped so tag + length + data still fit in that budget.
+  capped so the stored-count byte + tag + length + data still fit in that
+  budget.
 - **No updating the primary key** — `UPDATE ... SET id = ...` is rejected; change
   non-key columns only. To “move” a key, delete the old row and insert a new one.
 - **No old-file compatibility** — the file header carries a format version
-  (currently 6, which stores secondary-index catalog entries). Older files
-  are rejected with “unsupported file format version”.
+  (currently 7: constraints, REAL/BOOLEAN/NULL encoding, schema_version).
+  Older files are rejected with “unsupported file format version”.
 - **DELETE / UPDATE need a WHERE** — bare `DELETE FROM t` / `UPDATE t SET ...`
   without `WHERE` is not supported. `EXPLAIN` only wraps `SELECT` / `UPDATE` /
   `DELETE`.
 - **One table per tree** — each table owns its own B+ tree; the catalog on page 1
-  remembers schemas, root pages, row counts, indexes, and the shared free-list
-  head so pages freed by any table or index can be reused by any.
+  remembers schemas (with schema_version + constraints), root pages, row
+  counts, indexes, and the shared free-list head so pages freed by any
+  table or index (including `DROP TABLE`) can be reused by any.
 - **Single writer** — a file lock allows one open `Database` per path; no
   multi-connection MVCC or lock manager. Threads on one object are serialized.
 - **No nested transactions** — a second `BEGIN` (or `COMMIT`/`ROLLBACK`
