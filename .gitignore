@@ -13,3 +13,7 @@ benchmarks/bench_density.db
 benchmarks/bench_density.db-wal
 benchmarks/bench_index.db
 benchmarks/bench_index.db-wal
+
+
+# Personal study notes (kept on my laptop only)
+docs/day*.md
