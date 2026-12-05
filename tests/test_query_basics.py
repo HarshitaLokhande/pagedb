@@ -1,8 +1,4 @@
-"""
-Tests for query basics (Day 21): column selection / aliases, INSERT with
-column lists and multi-row VALUES, full WHERE expressions, and planner
-access paths that still prefer PK / index lookups when possible.
-"""
+"""Tests for column selection, INSERT shapes, and WHERE expressions."""
 
 from __future__ import annotations
 
@@ -45,11 +41,6 @@ from pagedb_core.tokenizer import Token, tokenize
 from pagedb_core.wal import wal_path_for
 
 
-# ---------------------------------------------------------------------------
-# Tokenizer
-# ---------------------------------------------------------------------------
-
-
 class TestQueryBasicsTokenizer(unittest.TestCase):
     def test_new_operators_and_keywords(self):
         tokens = tokenize(
@@ -75,11 +66,6 @@ class TestQueryBasicsTokenizer(unittest.TestCase):
                 ("NUMBER", 10),
             ],
         )
-
-
-# ---------------------------------------------------------------------------
-# Parser — SELECT columns / aliases, INSERT, WHERE shapes
-# ---------------------------------------------------------------------------
 
 
 class TestQueryBasicsParser(unittest.TestCase):
@@ -187,11 +173,6 @@ class TestQueryBasicsParser(unittest.TestCase):
                 continue
             self.assertIsInstance(stmt.where, CompareWhere)
             self.assertEqual(stmt.where.op, op)
-
-
-# ---------------------------------------------------------------------------
-# WHERE evaluation helpers
-# ---------------------------------------------------------------------------
 
 
 class TestWhereEval(unittest.TestCase):
@@ -319,11 +300,6 @@ class TestWhereEval(unittest.TestCase):
         )
 
 
-# ---------------------------------------------------------------------------
-# Planner / EXPLAIN shapes
-# ---------------------------------------------------------------------------
-
-
 class TestQueryBasicsPlanner(unittest.TestCase):
     def setUp(self):
         self.info = TableInfo(
@@ -435,11 +411,6 @@ class TestQueryBasicsPlanner(unittest.TestCase):
             self.assertIn("Estimated rows:", text)
             # Rough estimates are documented as approximate.
             self.assertRegex(text, r"Estimated rows: ~\d+")
-
-
-# ---------------------------------------------------------------------------
-# Integration — SELECT / INSERT / WHERE / UPDATE / DELETE / atomicity
-# ---------------------------------------------------------------------------
 
 
 class TestQueryBasicsIntegration(unittest.TestCase):

@@ -1,8 +1,4 @@
-"""
-Tests for B+ tree delete: underflow borrow/merge, invariants, persistence.
-
-Each test that might run long has an explicit timeout so a hang is obvious.
-"""
+"""Tests for B+ tree delete: underflow borrow/merge and invariants."""
 
 import os
 import random
@@ -86,10 +82,6 @@ class TestBPlusTreeDelete(unittest.TestCase):
             page_num = next_leaf
         return counts
 
-    # ------------------------------------------------------------------
-    # Simple delete (no underflow)
-    # ------------------------------------------------------------------
-
     def test_delete_from_leaf_without_underflow(self):
         """Deleting a key from a leaf that stays above minimum just removes it."""
         pager, tree = self._open_tree()
@@ -108,10 +100,6 @@ class TestBPlusTreeDelete(unittest.TestCase):
             self.assertEqual(remaining, [0, 1, 2, 3, 4, 6, 7, 8, 9])
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Borrow (redistribute) from siblings
-    # ------------------------------------------------------------------
 
     def test_borrow_from_right_sibling(self):
         """
@@ -194,10 +182,6 @@ class TestBPlusTreeDelete(unittest.TestCase):
             self.assertEqual(len(self._leaf_key_counts(tree)), 2)
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Merge
-    # ------------------------------------------------------------------
 
     def test_merge_leaves(self):
         """
@@ -357,10 +341,6 @@ class TestBPlusTreeDelete(unittest.TestCase):
         finally:
             pager.close()
 
-    # ------------------------------------------------------------------
-    # Missing key / delete all
-    # ------------------------------------------------------------------
-
     def test_delete_missing_key(self):
         """delete() returns False when the key is not present."""
         pager, tree = self._open_tree()
@@ -400,10 +380,6 @@ class TestBPlusTreeDelete(unittest.TestCase):
             tree.check_invariants()
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Randomized stress + invariants
-    # ------------------------------------------------------------------
 
     @pytest.mark.slow
     @unittest.skipIf(
@@ -528,10 +504,6 @@ class TestBPlusTreeDelete(unittest.TestCase):
             with self.subTest(seed=seed):
                 self._run_randomized_mixed_ops(seed)
 
-    # ------------------------------------------------------------------
-    # Persistence after deletes
-    # ------------------------------------------------------------------
-
     def test_reopen_persistence_after_deletes(self):
         """Deletes must survive close / reopen via the Pager."""
         pager, tree = self._open_tree()
@@ -555,10 +527,6 @@ class TestBPlusTreeDelete(unittest.TestCase):
             self.assertEqual(tree2.range_scan(0, 300), odd)
         finally:
             pager2.close()
-
-    # ------------------------------------------------------------------
-    # Free-page list (merged pages reused on later inserts)
-    # ------------------------------------------------------------------
 
     def test_free_page_reused_after_merge(self):
         """
@@ -615,7 +583,6 @@ class TestBPlusTreeDelete(unittest.TestCase):
             tree.check_invariants()
         finally:
             pager.close()
-
 
 if __name__ == "__main__":
     unittest.main()

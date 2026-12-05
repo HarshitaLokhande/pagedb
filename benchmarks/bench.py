@@ -1,23 +1,4 @@
-"""
-bench.py — simple performance numbers for pagedb.
-
-Measures:
-  1. 100,000 inserts as single autocommit statements
-  2. 100,000 inserts in BEGIN...COMMIT batches of 1,000
-  3. 1,000 primary-key point lookups  (WHERE id = n)
-  4. 1,000 full-scan filters          (WHERE on a non-key column)
-  5. One range query on the primary key
-  6. Variable-length leaf density (20,000 rows, tiny vs mixed values)
-     — leaf pages used, avg keys/leaf, PK lookup speed, vs old ~37/leaf
-  7. Full scan vs INDEX_LOOKUP (20,000 rows, 500 non-key lookups)
-
-Results are printed as a table and written to benchmarks/results.md.
-
-Run from the repo root:
-    python benchmarks/bench.py
-    python benchmarks/bench.py --density-only   # skip the slow 100k suite
-    python benchmarks/bench.py --index-only     # only full-scan vs INDEX_LOOKUP
-"""
+"""Performance benchmarks for pagedb; writes benchmarks/results.md."""
 
 from __future__ import annotations
 
@@ -28,7 +9,6 @@ import sys
 import time
 from pathlib import Path
 
-# Allow `python benchmarks/bench.py` without installing the package.
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -37,17 +17,13 @@ from pagedb_core.btree import BPlusTree
 from pagedb_core.database import Database
 from pagedb_core.pager import Pager
 
-# ---------------------------------------------------------------------------
-# Tunables
-# ---------------------------------------------------------------------------
-
 NUM_ROWS = 100_000
 BATCH_SIZE = 1_000
 NUM_LOOKUPS = 1_000
 RANGE_LOW = 40_000
 RANGE_HIGH = 40_099  # 100 keys in the range
 
-# Variable-length density comparison (step 4c).
+# Variable-length leaf density comparison.
 DENSITY_ROWS = 20_000
 DENSITY_LOOKUPS = 5_000
 TINY_VALUE = b"x" * 10  # ~10-byte payloads
@@ -303,7 +279,6 @@ def run_benchmark() -> list[tuple[str, str, str]]:
     """
     results: list[tuple[str, str, str]] = []
 
-    # ---- 1. Autocommit bulk insert (before / baseline) ------------------
     _remove_db_files(DB_PATH)
     db = Database(str(DB_PATH))
     try:
@@ -325,7 +300,6 @@ def run_benchmark() -> list[tuple[str, str, str]]:
     finally:
         db.close()
 
-    # ---- 2. Batched transactional insert (after) ------------------------
     _remove_db_files(DB_PATH)
     db = Database(str(DB_PATH))
     try:
@@ -347,8 +321,6 @@ def run_benchmark() -> list[tuple[str, str, str]]:
         )
         print(f"  done in {elapsed:.2f}s ({ips:,.0f} inserts/sec)", flush=True)
 
-        # Lookups run against the batched database (same final data).
-        # ---- 3. Primary-key point lookups -------------------------------
         rng = random.Random(42)
         keys = [rng.randint(1, NUM_ROWS) for _ in range(NUM_LOOKUPS)]
 
@@ -369,7 +341,6 @@ def run_benchmark() -> list[tuple[str, str, str]]:
         )
         print(f"  done in {elapsed:.3f}s ({lps:,.0f} lookups/sec)", flush=True)
 
-        # ---- 4. Full-scan filter on non-key column ----------------------
         scores = [rng.randint(0, 999) for _ in range(NUM_LOOKUPS)]
 
         print(
@@ -394,7 +365,6 @@ def run_benchmark() -> list[tuple[str, str, str]]:
         )
         print(f"  done in {elapsed:.2f}s ({sps:,.1f} lookups/sec)", flush=True)
 
-        # ---- 5. Range query on primary key ------------------------------
         print(
             f"Running range query id >= {RANGE_LOW} AND id <= {RANGE_HIGH}...",
             flush=True,
@@ -516,7 +486,7 @@ Compares packing against the old fixed 100-byte slot layout
 ## How to read these
 
 - **Bulk insert (autocommit)** — one SQL INSERT per row, each ending in its
-  own WAL commit + fsync.  This is the Day 5 baseline ("before").
+  own WAL commit + fsync (autocommit baseline).
 - **Bulk insert (batched txn)** — same 100,000 rows, but grouped into
   `BEGIN` ... 1,000 inserts ... `COMMIT` batches.  One fsync per batch
   ("after" transactions).
@@ -620,7 +590,6 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print(f"Wrote {RESULTS_PATH}")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

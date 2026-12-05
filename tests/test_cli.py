@@ -1,10 +1,4 @@
-"""
-Tests for the non-interactive pieces of the pagedb CLI.
-
-We do not drive the interactive prompt loop here — that would hang waiting
-for stdin.  Instead we check table formatting, meta-commands, SQL buffering,
-and that SQL errors become messages instead of uncaught exceptions.
-"""
+"""Tests for CLI formatting, meta-commands, and SQL buffering."""
 
 import io
 import os
@@ -274,7 +268,6 @@ class TestCliMainLocked(unittest.TestCase):
         self.assertIn("error:", combined.lower())
         self.assertNotIn("traceback", combined.lower())
         self.assertEqual(combined.strip().count("\n"), 0)
-
 
 if __name__ == "__main__":
     unittest.main()

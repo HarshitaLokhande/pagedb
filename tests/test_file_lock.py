@@ -1,12 +1,4 @@
-"""
-Single-writer file-lock tests (Day 15).
-
-Covers:
-  - second Database on the same path in this process → DatabaseLockedError
-  - subprocess holding the DB → parent gets DatabaseLockedError
-  - subprocess dies with os._exit → parent can open again
-  - close then reopen in the same process works
-"""
+"""Single-writer file-lock tests."""
 
 from __future__ import annotations
 
@@ -74,10 +66,6 @@ class TestFileLock(unittest.TestCase):
                 f"returncode={proc.poll()}"
             )
 
-    # ------------------------------------------------------------------
-    # Same process
-    # ------------------------------------------------------------------
-
     def test_second_open_same_process_raises(self) -> None:
         db = Database(self.path)
         try:
@@ -135,10 +123,6 @@ class TestFileLock(unittest.TestCase):
             self.assertEqual(ids, list(range(1, 21)) + list(range(100, 120)))
         finally:
             db.close()
-
-    # ------------------------------------------------------------------
-    # Cross process
-    # ------------------------------------------------------------------
 
     def test_subprocess_holding_blocks_parent(self) -> None:
         # Seed a file so the child has something to open.
@@ -216,7 +200,6 @@ class TestFileLock(unittest.TestCase):
             self.assertEqual(rows, [(1, "Alice")])
         finally:
             db.close()
-
 
 if __name__ == "__main__":
     unittest.main()

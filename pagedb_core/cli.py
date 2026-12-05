@@ -1,12 +1,4 @@
-"""
-cli.py — simple interactive SQL shell for pagedb.
-
-Run:
-    python -m pagedb_core.cli mydb.db
-
-Type SQL statements ending with a semicolon.  Dot-commands (.help, .tables,
-.exit) work without a trailing semicolon, like SQLite's shell.
-"""
+"""Interactive SQL shell for pagedb."""
 
 from __future__ import annotations
 
@@ -35,10 +27,6 @@ Transactions:
   BEGIN; ... ROLLBACK; undo everything since BEGIN
 """
 
-
-# ---------------------------------------------------------------------------
-# Formatting helpers (unit-tested without the interactive loop)
-# ---------------------------------------------------------------------------
 
 def _format_cell(cell: Any) -> str:
     if cell is None:
@@ -96,7 +84,6 @@ def format_result(result: dict[str, Any]) -> str:
     action = result.get("action")
     table = result.get("table", "")
     if action == "explain":
-        # Planner lines already formatted: Plan / Condition / Estimated rows.
         lines = result.get("lines") or []
         return "\n".join(str(line) for line in lines)
     if action == "create_table":
@@ -151,15 +138,9 @@ def handle_dot_command(command: str, db: Database) -> tuple[bool, str]:
 
 
 def append_sql_line(buffer: str, line: str) -> tuple[str, Optional[str]]:
-    """
-    Add one typed line to the SQL buffer.
-
-    Returns (new_buffer, complete_statement_or_None).
-    A statement is complete when the accumulated text contains a ';'.
-    """
+    """Add one line; return (new_buffer, complete_stmt_or_None) when ';' seen."""
     stripped = line.strip()
 
-    # Blank lines do nothing while we are waiting for the start of SQL.
     if not buffer and not stripped:
         return "", None
 
@@ -169,11 +150,9 @@ def append_sql_line(buffer: str, line: str) -> tuple[str, Optional[str]]:
         new_buffer = line.rstrip("\n")
 
     if ";" in new_buffer:
-        # Take everything up through the first semicolon as one statement.
         idx = new_buffer.index(";")
         complete = new_buffer[: idx + 1].strip()
         rest = new_buffer[idx + 1 :].strip()
-        # We ignore leftover text after ';' for simplicity (one stmt at a time).
         _ = rest
         return "", complete
 
@@ -181,14 +160,8 @@ def append_sql_line(buffer: str, line: str) -> tuple[str, Optional[str]]:
 
 
 def run_statement(db: Database, sql: str) -> str:
-    """
-    Execute one SQL string and return display text.
-
-    SQL / engine errors become clear messages; they do not crash the shell.
-    """
+    """Execute one SQL string; engine errors become display text."""
     try:
-        # Database.execute expects SQL without requiring the trailing ';',
-        # but the parser is fine with either — strip trailing whitespace/';.
         cleaned = sql.strip()
         if cleaned.endswith(";"):
             cleaned = cleaned[:-1].strip()
@@ -199,10 +172,6 @@ def run_statement(db: Database, sql: str) -> str:
     except Exception as exc:  # noqa: BLE001 — shell must stay alive
         return f"Error: {exc}"
 
-
-# ---------------------------------------------------------------------------
-# Interactive loop
-# ---------------------------------------------------------------------------
 
 def repl(db: Database, input_func=input, output_func=print) -> None:
     """Read-eval-print loop.  input_func / output_func are hooks for tests."""
@@ -223,7 +192,6 @@ def repl(db: Database, input_func=input, output_func=print) -> None:
 
         stripped = line.strip()
 
-        # Dot-commands only when we are not mid-statement.
         if not buffer and stripped.startswith("."):
             should_exit, message = handle_dot_command(stripped, db)
             if message:
@@ -261,7 +229,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         db.close()
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

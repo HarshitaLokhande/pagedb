@@ -1,10 +1,4 @@
-"""
-Tests for the query planner, EXPLAIN, and per-table row counts (Day 12).
-
-Covers: plan choice for each query shape, EXPLAIN text and side-effect
-safety, catalog row counts after insert/delete/rollback/reopen, and CLI
-formatting of EXPLAIN results.
-"""
+"""Tests for the query planner, EXPLAIN, and per-table row counts."""
 
 import os
 import tempfile

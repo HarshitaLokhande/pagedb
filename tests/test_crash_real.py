@@ -1,10 +1,6 @@
-"""
-Real crash-recovery tests: kill a subprocess with os._exit(1), then
-reopen the database in this process and check what survived.
+"""Real crash-recovery tests via subprocess hard-exit (os._exit).
 
-These tests exercise the same WAL rules as the simulated Day 4 / Day 6
-cases, but with a genuine hard exit (no Python cleanup) in a child
-process.  See tests/crash_worker.py for the crash scenarios.
+See tests/crash_worker.py for crash scenarios.
 """
 
 from __future__ import annotations
@@ -71,10 +67,6 @@ class TestRealCrashRecovery(unittest.TestCase):
             timeout=SUBPROCESS_TIMEOUT,
         )
 
-    # ------------------------------------------------------------------
-    # (a) Autocommit work must survive a hard exit
-    # ------------------------------------------------------------------
-
     def test_crash_after_autocommit_survives(self) -> None:
         """
         After INSERTs in autocommit mode have returned, a hard crash
@@ -94,10 +86,6 @@ class TestRealCrashRecovery(unittest.TestCase):
         finally:
             db.close()
 
-    # ------------------------------------------------------------------
-    # (b) Open transaction must be discarded
-    # ------------------------------------------------------------------
-
     def test_crash_mid_transaction_discards_uncommitted(self) -> None:
         """
         Crash inside BEGIN ... before COMMIT: uncommitted rows gone,
@@ -116,10 +104,6 @@ class TestRealCrashRecovery(unittest.TestCase):
             self.assertEqual(rows, [(1, "Alice")])
         finally:
             db.close()
-
-    # ------------------------------------------------------------------
-    # (c) WAL commit marker durable, main file not yet flushed
-    # ------------------------------------------------------------------
 
     def test_crash_after_wal_commit_recovers(self) -> None:
         """
@@ -141,10 +125,6 @@ class TestRealCrashRecovery(unittest.TestCase):
         finally:
             db.close()
 
-    # ------------------------------------------------------------------
-    # (d) Torn (truncated) last WAL record is ignored
-    # ------------------------------------------------------------------
-
     def test_crash_with_torn_wal_record(self) -> None:
         """
         A truncated last WAL record must not corrupt recovery.
@@ -163,7 +143,6 @@ class TestRealCrashRecovery(unittest.TestCase):
             self.assertEqual(rows, [(1, "Alice")])
         finally:
             db.close()
-
 
 if __name__ == "__main__":
     unittest.main()

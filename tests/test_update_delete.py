@@ -1,10 +1,4 @@
-"""
-Tests for SQL DELETE and UPDATE (Day 9).
-
-Covers delete/update by key, range, and non-key column; missing rows;
-primary-key update errors; type/length checks; rollback; crash/reopen;
-and SELECT correctness afterwards.
-"""
+"""Tests for SQL DELETE and UPDATE."""
 
 import os
 import tempfile
@@ -96,10 +90,6 @@ class TestDeleteUpdate(unittest.TestCase):
         db.execute("INSERT INTO users VALUES (4, 'Dave')")
         db.execute("INSERT INTO users VALUES (5, 'Eve')")
 
-    # ------------------------------------------------------------------
-    # DELETE
-    # ------------------------------------------------------------------
-
     def test_delete_by_primary_key(self):
         db = Database(self.path)
         try:
@@ -165,10 +155,6 @@ class TestDeleteUpdate(unittest.TestCase):
             )
         finally:
             db.close()
-
-    # ------------------------------------------------------------------
-    # UPDATE
-    # ------------------------------------------------------------------
 
     def test_update_one_row_by_key(self):
         db = Database(self.path)
@@ -289,10 +275,6 @@ class TestDeleteUpdate(unittest.TestCase):
                 )
         finally:
             db.close()
-
-    # ------------------------------------------------------------------
-    # Transactions: ROLLBACK restores rows
-    # ------------------------------------------------------------------
 
     def test_rollback_restores_deleted_rows(self):
         db = Database(self.path)
@@ -421,10 +403,6 @@ class TestDeleteUpdate(unittest.TestCase):
         finally:
             db2.close()
 
-    # ------------------------------------------------------------------
-    # Crash / reopen: uncommitted work discarded; committed kept
-    # ------------------------------------------------------------------
-
     def test_crash_open_txn_discards_delete(self):
         db = Database(self.path)
         try:
@@ -483,7 +461,6 @@ class TestDeleteUpdate(unittest.TestCase):
             )
         finally:
             db2.close()
-
 
 if __name__ == "__main__":
     unittest.main()

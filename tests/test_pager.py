@@ -1,7 +1,4 @@
-"""
-Tests for the Pager — the component that reads and writes fixed-size pages
-to a database file on disk.
-"""
+"""Tests for the Pager."""
 
 import os
 import struct
@@ -25,10 +22,6 @@ class TestPager(unittest.TestCase):
         if os.path.exists(self.path):
             os.remove(self.path)
 
-    # ------------------------------------------------------------------
-    # Creating a new database file
-    # ------------------------------------------------------------------
-
     def test_create_new_file_has_header_page(self):
         """A brand-new database should have exactly 1 page (the header)."""
         pager = Pager(self.path)
@@ -46,10 +39,6 @@ class TestPager(unittest.TestCase):
             self.assertEqual(page_count, 1)
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Writing and reading a page
-    # ------------------------------------------------------------------
 
     def test_write_and_read_page(self):
         """Data written to a page should come back unchanged when read."""
@@ -69,35 +58,23 @@ class TestPager(unittest.TestCase):
         finally:
             pager.close()
 
-    # ------------------------------------------------------------------
-    # Persistence across reopen
-    # ------------------------------------------------------------------
-
     def test_reopen_restores_page_count_and_data(self):
         """Closing and reopening must restore page count and stored data."""
-        # --- first session: create and write ---
         pager = Pager(self.path)
         page_num = pager.allocate_page()
         data = b"B" * PAGE_SIZE
         pager.write_page(page_num, data)
         pager.close()
 
-        # --- second session: reopen and check ---
         pager2 = Pager(self.path)
         try:
-            # The allocated page should still be readable.
             result = pager2.read_page(page_num)
             self.assertEqual(result, data)
 
-            # Allocating again should give the next free page number.
             next_page = pager2.allocate_page()
             self.assertEqual(next_page, 2)
         finally:
             pager2.close()
-
-    # ------------------------------------------------------------------
-    # Allocating several pages
-    # ------------------------------------------------------------------
 
     def test_allocate_several_pages(self):
         """allocate_page should return consecutive page numbers."""
@@ -113,10 +90,6 @@ class TestPager(unittest.TestCase):
                 self.assertEqual(page, b"\x00" * PAGE_SIZE)
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Error cases
-    # ------------------------------------------------------------------
 
     def test_read_invalid_page_number(self):
         """Reading a page that does not exist should raise an error."""
@@ -160,10 +133,6 @@ class TestPager(unittest.TestCase):
         finally:
             pager.close()
 
-    # ------------------------------------------------------------------
-    # Cache write-through behaviour
-    # ------------------------------------------------------------------
-
     def test_cache_write_through(self):
         """
         After write_page, reading from a *new* Pager on the same file
@@ -182,7 +151,6 @@ class TestPager(unittest.TestCase):
             self.assertEqual(pager2.read_page(page_num), data)
         finally:
             pager2.close()
-
 
 if __name__ == "__main__":
     unittest.main()

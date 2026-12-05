@@ -1,6 +1,4 @@
-"""
-Tests for the SQL parser.
-"""
+"""Tests for the SQL parser."""
 
 import unittest
 

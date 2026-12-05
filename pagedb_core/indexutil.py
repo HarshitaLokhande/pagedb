@@ -1,16 +1,4 @@
-"""
-indexutil.py — stable hash keys for secondary indexes.
-
-Each index entry is a B+ tree key that packs:
-    key = (hash31(column_value) << 31) | primary_key
-
-so every entry is unique even when many rows share the same column value.
-The stored value is always empty bytes; the caller of index_lookup verifies
-the real row value after reading candidate primary keys.
-
-NULL values are not indexed (UNIQUE allows multiple NULLs; equality
-lookups on NULL use IS NULL / full scan, not INDEX_LOOKUP).
-"""
+"""Stable hash keys for secondary indexes."""
 
 from __future__ import annotations
 
@@ -18,7 +6,7 @@ import hashlib
 import struct
 from typing import Union
 
-# Primary keys used with secondary indexes must fit in 31 bits.
+# Index PKs must fit in 31 bits.
 INDEX_PK_BITS = 31
 INDEX_PK_MAX = (1 << INDEX_PK_BITS) - 1  # 2**31 - 1
 INDEX_PK_MASK = INDEX_PK_MAX
@@ -27,12 +15,7 @@ IndexValue = Union[None, int, float, str, bool]
 
 
 def hash31(value: IndexValue) -> int:
-    """
-    Stable 31-bit hash of a column value.
-
-    Uses SHA-256 (not Python's randomized hash()) so the same value always
-    maps to the same bucket across process restarts.
-    """
+    """Stable 31-bit SHA-256 hash (not Python's randomized hash())."""
     if value is None:
         raise TypeError("NULL values are not hashed for secondary indexes")
     if isinstance(value, bool):
@@ -53,11 +36,7 @@ def hash31(value: IndexValue) -> int:
 
 
 def make_index_key(value: IndexValue, pk: int) -> int:
-    """
-    Build the unique B+ tree key for (column value, primary key).
-
-    Requires 0 <= pk <= INDEX_PK_MAX.  value must not be NULL.
-    """
+    """Pack hash31(value) with pk; requires 0 <= pk <= INDEX_PK_MAX, non-NULL."""
     if not isinstance(pk, int) or isinstance(pk, bool) or pk < 0 or pk > INDEX_PK_MAX:
         raise ValueError(
             f"Primary key for index must be between 0 and {INDEX_PK_MAX}, "
@@ -72,8 +51,6 @@ def pk_from_index_key(key: int) -> int:
 
 
 def index_key_range(value: IndexValue) -> tuple[int, int]:
-    """
-    Inclusive [low, high] range covering every possible PK for hash31(value).
-    """
+    """Inclusive [low, high] covering every PK for hash31(value)."""
     base = hash31(value) << INDEX_PK_BITS
     return base, base | INDEX_PK_MASK

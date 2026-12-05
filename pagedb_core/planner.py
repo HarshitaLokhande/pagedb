@@ -1,28 +1,4 @@
-"""
-planner.py — choose a simple access path for SELECT / UPDATE / DELETE.
-
-This is a *rule-based* planner (no cost model).  It looks at the WHERE
-clause, the table's primary key, and any secondary indexes, then picks one of:
-
-    PK_POINT_LOOKUP   — WHERE pk = value          (B+ tree search)
-    PK_RANGE_SCAN     — WHERE pk in an INT range  (B+ tree range)
-    INDEX_LOOKUP      — WHERE indexed_col = value (secondary index)
-    FULL_TABLE_SCAN   — no WHERE, or a non-key / non-indexed filter
-    ROW_COUNT         — COUNT(*) with no WHERE    (catalog row_count)
-    PK_FIRST          — MIN(pk) with no WHERE     (leftmost leaf entry)
-    PK_LAST           — MAX(pk) with no WHERE     (rightmost leaf entry)
-
-Priority: a primary-key equality always wins over a secondary index.
-When WHERE is a top-level AND (or legacy AndWhere) containing an
-indexable predicate, that predicate drives the access path.  The
-executor always re-checks the *full* WHERE on every fetched row.
-
-ORDER BY on the primary key needs no sort (B+ tree leaf order; reverse
-for DESC).  ORDER BY on any other column needs a SORT step.
-
-The executor runs whatever plan we return, so EXPLAIN always matches
-what really executes.
-"""
+"""Rule-based access-path planner for SELECT / UPDATE / DELETE."""
 
 from dataclasses import dataclass, field
 from typing import Optional, Union
@@ -100,7 +76,6 @@ class JoinPlan:
     right_key: Optional[str] = None
     build_side: Optional[str] = None  # "left" | "right" for HASH_JOIN
     estimated_rows: int = 0
-    # WHERE pushdown applied to the right table before / during the join.
     pushed_where: Optional[WhereExpr] = None
 
 
@@ -134,12 +109,11 @@ class SubqueryPlan:
     select: Select
     plan: "Plan"
     correlated: bool = False
-    # Runtime cache (filled once by the executor for uncorrelated).
+    # Filled once by the executor for uncorrelated subqueries.
     cached: bool = False
     cached_scalar: object = None
     cached_values: Optional[list] = None
     cached_exists: Optional[bool] = None
-
 
 # INT bounds used when a PK range is open on one side.
 _PK_MIN = -(2**63)
@@ -186,20 +160,13 @@ class Plan:
     group_by: Optional[list[str]] = None
     having: Optional[WhereExpr] = None
     select_items: Optional[list[SelectItem]] = None
-    # Rewritten SELECT list (qualified columns) for join plans.
     select_list: Optional[list[tuple[str, Optional[str]]]] = None
-    # Join extras (None / empty → single-table plan).
     table_alias: Optional[str] = None
     joins: list[JoinPlan] = field(default_factory=list)
-    # Correlation name → pushed single-table WHERE.
     pushed_filters: dict[str, WhereExpr] = field(default_factory=dict)
-    # Output estimate after grouping (EXPLAIN shows separately).
     estimated_groups: Optional[int] = None
-    # Ordered correlation names in join order (leftmost first).
     join_order: list[str] = field(default_factory=list)
-    # Leftmost table scan estimate (EXPLAIN); estimated_rows is final.
     base_estimated_rows: Optional[int] = None
-    # Subqueries in WHERE / HAVING / SELECT list.
     subqueries: list[SubqueryPlan] = field(default_factory=list)
 
 
@@ -349,8 +316,7 @@ def _resolve_subquery_ref(
             f"Unknown column {col!r} in table {inner_info.name!r}"
         )
 
-    # Qualified with the inner correlation name (alias, or table when
-    # there is no alias) → always inner.
+    # Qualified with the inner correlation name → always inner.
     if qual == inner_corr:
         if col not in inner_info.col_names:
             raise SQLSyntaxError(
@@ -358,9 +324,7 @@ def _resolve_subquery_ref(
             )
         return ("inner", col)
 
-    # Outer scope (alias or table name of an enclosing query).
-    # When the inner FROM uses an alias, the bare table name refers to
-    # the outer occurrence (FROM t AS s ... t.id means outer t).
+    # With an inner alias, bare table name means the outer occurrence.
     for corr, tname, info in outer_scope:
         if qual == corr or qual == tname:
             if col not in info.col_names:
@@ -369,7 +333,6 @@ def _resolve_subquery_ref(
                 )
             return ("outer", corr, col)
 
-    # No alias on the inner table: allow table-name qualification.
     if qual == inner_info.name:
         if col not in inner_info.col_names:
             raise SQLSyntaxError(
@@ -397,7 +360,6 @@ def _rewrite_correlated_where(
     if expr is None:
         return None, False
     if not outer_scope:
-        # Still strip inner qualifiers so bare names validate.
         pass
 
     inner_info = tables.get(inner_stmt.table)
@@ -464,10 +426,7 @@ def _rewrite_correlated_where(
                     ),
                     True,
                 )
-            # outer vs outer — bind both at runtime via two CorrParams
-            # compared as constants; encode as CompareWhere on a dummy
-            # by evaluating during bind.  Represent as comparing params
-            # with a synthetic always-true inner check when equal.
+            # Outer-vs-outer: bind both sides as CorrParams at runtime.
             raise SQLSyntaxError(
                 "Comparing two outer columns inside a subquery is "
                 "not supported"
@@ -571,8 +530,6 @@ def _rewrite_correlated_where(
             right, c2 = walk(node.right)
             return BoolOr(left=left, right=right), c1 or c2
 
-        # Nested subqueries / EXISTS / IN-subquery: leave as-is; column
-        # on the outer side of InSubqueryWhere still needs resolving.
         if isinstance(node, CompareSubqueryWhere):
             kind = resolve(node.column)
             if kind[0] != "inner":
@@ -637,7 +594,7 @@ def _attach_subqueries(
             if item.subquery is not None:
                 found.append(("scalar", item.subquery))
 
-    # Deduplicate by object identity (same AST node → one cache slot).
+    # Same AST node → one cache slot.
     seen: set[int] = set()
     unique: list[tuple[str, Select]] = []
     for kind, sel in found:
@@ -662,8 +619,6 @@ def _attach_subqueries(
                 sel.where, sel, tables, parent_scope
             )
         elif sel.where is not None:
-            # No outer scope (top-level uncorrelated): still normalize
-            # qualified inner refs to bare names when possible.
             sel.where, correlated = _rewrite_correlated_where(
                 sel.where, sel, tables, []
             )
@@ -671,9 +626,6 @@ def _attach_subqueries(
         inner = plan_statement(
             sel, tables, indexes, outer_scope=parent_scope
         )
-        # Nested correlated children also imply this plan runs in a
-        # correlated context only if *this* select references outer —
-        # nested ones are planned on inner.plan.subqueries.
         subplans.append(
             SubqueryPlan(
                 index=i,
@@ -813,7 +765,6 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
     if info is None:
         raise UnknownTableError(f"Unknown table: {stmt.table!r}")
 
-    # Allow users u ... WHERE u.id = ... by stripping the alias/table prefix.
     corr = _corr_name(stmt.table, stmt.table_alias)
     if stmt.where is not None:
         stmt.where = _strip_single_table_where(
@@ -893,23 +844,19 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
     output_names = _select_output_names(stmt, info)
     needs_sort = _order_needs_sort(stmt, info, output_names)
 
-    # GROUP BY / multi-item aggregate path (hash aggregate).
     if stmt.group_by is not None or _multi_agg_select(stmt):
         base = _plan_for(stmt.table, stmt.where, tables, indexes)
         if stmt.aggregate is not None:
             base.aggregate = stmt.aggregate
-        # Keep scan estimate; expose group estimate separately.
         scan_est = base.estimated_rows
         base.estimated_groups = max(1, scan_est // 3) if scan_est > 0 else 0
         return _with_select_extras(base, stmt, needs_sort)
 
-    # Validate / plan classic single aggregate.
     if stmt.aggregate is not None:
         agg = stmt.aggregate
         _validate_one_aggregate(agg, info)
 
-        # Fast paths: no WHERE, use catalog / leaf ends.
-        # COUNT(*) can use catalog row_count; COUNT(col) / DISTINCT must scan.
+        # COUNT(*) uses catalog; COUNT(col)/DISTINCT must scan.
         if stmt.where is None and not agg.distinct:
             if agg.func == "COUNT" and agg.column is None:
                 return _with_select_extras(
@@ -953,7 +900,6 @@ def _plan_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
         base.estimated_rows = 1
         return _with_select_extras(base, stmt, needs_sort)
 
-    # Plain SELECT * / columns (optional WHERE / ORDER BY / LIMIT / DISTINCT).
     base = _plan_for(stmt.table, stmt.where, tables, indexes)
     return _with_select_extras(base, stmt, needs_sort)
 
@@ -966,11 +912,6 @@ def _multi_agg_select(stmt: Select) -> bool:
         len(aggs) >= 1
         and any(it.aggregate is None for it in stmt.select_items)
     )
-
-
-# ---------------------------------------------------------------------------
-# Join planning
-# ---------------------------------------------------------------------------
 
 
 def _corr_name(table: str, alias: Optional[str]) -> str:
@@ -1355,8 +1296,7 @@ def _choose_join_algorithm(
             build_side = "right" if right_est <= left_est else "left"
             right_access = FULL_TABLE_SCAN
         elif alg == INDEX_NESTED_LOOP:
-            # Keep PK / index probe when available; otherwise full scan
-            # of the inner side per outer row (still labeled INL).
+            # Prefer PK/index probe; else full inner scan per outer row.
             pass
         elif alg == NESTED_LOOP:
             right_access = FULL_TABLE_SCAN
@@ -1395,7 +1335,6 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
     scope = _build_scope(stmt, tables)
     left_corr, left_table, left_info = scope[0]
 
-    # Rewrite all column refs to qualified form and validate.
     rewritten_joins: list[JoinClause] = []
     for j in stmt.joins:
         on = _rewrite_where_cols(j.on, scope, context="JOIN ON")
@@ -1411,7 +1350,6 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
 
     where = _rewrite_where_cols(stmt.where, scope, context="WHERE")
 
-    # Validate / rewrite projection, group, order, aggregates.
     _validate_join_projection(stmt, scope)
     group_by = None
     if stmt.group_by is not None:
@@ -1423,7 +1361,6 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
 
     having = _rewrite_where_cols(stmt.having, scope, context="HAVING")
     if stmt.order_by is not None and stmt.order_by.aggregate is None:
-        # May be alias or column — resolve columns when possible.
         try:
             ob_col = _rewrite_col_ref(
                 stmt.order_by.column, scope, context="ORDER BY"
@@ -1434,12 +1371,10 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
                 aggregate=stmt.order_by.aggregate,
             )
         except SQLSyntaxError:
-            # Alias / aggregate label — leave as-is; checked later.
             order_by = stmt.order_by
     else:
         order_by = stmt.order_by
 
-    # Push single-table conjuncts from WHERE.
     pushed: dict[str, list[WhereExpr]] = {c: [] for c, _, _ in scope}
     residual: list[WhereExpr] = []
     right_corrs = {_corr_name(j.table, j.alias) for j in rewritten_joins}
@@ -1453,8 +1388,7 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
         corrs = _where_corr_set(part)
         if corrs is not None and len(corrs) == 1:
             (only,) = tuple(corrs)
-            # Do not push WHERE on the nullable side of a LEFT JOIN
-            # (would turn it into INNER).
+            # Do not push WHERE onto the nullable side of a LEFT JOIN.
             if only in left_join_rights:
                 residual.append(part)
             else:
@@ -1492,7 +1426,6 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
         right_bare = _split_col(right_key)[1] if right_key else None
 
         r_push = pushed_filters.get(r_corr)
-        # Estimate right side with pushdown (INNER only reaches here with push).
         if r_push is not None:
             r_scan = _plan_for(
                 jclause.table,
@@ -1512,7 +1445,7 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
             right_est,
             is_eq,
         )
-        # LEFT JOIN must preserve the left side — always build the right.
+        # LEFT JOIN always builds the right side (preserve left rows).
         if alg == HASH_JOIN and jclause.join_type == "LEFT":
             build_side = "right"
         out_est = _estimate_join_rows(
@@ -1539,7 +1472,6 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
 
     residual_where = _combine_and(residual)
 
-    # Rewrite select_list / select_items / aggregate to qualified names.
     new_select_list = None
     if stmt.select_list is not None:
         new_select_list = [
@@ -1580,7 +1512,6 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
                     )
                 )
             else:
-                # Literal or scalar subquery — keep as-is.
                 new_select_items.append(item)
     new_aggregate = None
     if stmt.aggregate is not None:
@@ -1594,8 +1525,6 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
             func=agg.func, column=ncol, distinct=agg.distinct
         )
 
-    # Mutate a shallow copy of stmt fields onto the plan via a temp Select
-    # for _with_select_extras / needs_sort.
     plan_stmt = Select(
         table=stmt.table,
         where=residual_where,
@@ -1629,7 +1558,6 @@ def _plan_join_select(stmt: Select, tables: dict, indexes: dict) -> Plan:
         aggregate=new_aggregate,
         base_estimated_rows=left_plan.estimated_rows,
     )
-    # Attach left pushdown for executor (qualified form in pushed_filters).
     if left_push is not None and left_corr not in plan.pushed_filters:
         plan.pushed_filters[left_corr] = left_push
 
@@ -1707,7 +1635,6 @@ def _validate_join_group_by(
             for col, _a in stmt.select_list
         ]
     elif stmt.select_list is None and stmt.aggregate is None:
-        # SELECT * GROUP BY — every column must be grouped (rare).
         for corr, _t, info in scope:
             for col in info.col_names:
                 plain_cols.append(_qualify(corr, col))
@@ -1740,7 +1667,6 @@ def _join_output_names(
             alias if alias is not None else _bare_output_name(col)
             for col, alias in stmt.select_list
         ]
-    # SELECT *
     names = []
     bare_counts: dict[str, int] = {}
     for _corr, _t, info in scope:
@@ -1767,7 +1693,7 @@ def _join_order_needs_sort(
     name = stmt.order_by.column
     if name in output_names:
         return True
-    # Qualified base column — joins are not PK-ordered overall.
+    # Joined output is not PK-ordered overall.
     try:
         _resolve_column(name, scope, context="ORDER BY")
         return True
@@ -1835,7 +1761,6 @@ def _validate_group_by(stmt: Select, info) -> None:
     elif stmt.select_list is not None:
         plain_cols = [col for col, _a in stmt.select_list]
     elif stmt.select_list is None and stmt.aggregate is None:
-        # SELECT * with GROUP BY — every column must be grouped.
         plain_cols = list(info.col_names)
 
     for col in plain_cols:
@@ -1865,26 +1790,21 @@ def _order_needs_sort(
         return False
 
     ob = stmt.order_by
-    # Aggregate expression in ORDER BY always needs a sort of groups.
     if ob.aggregate is not None:
         return True
 
     name = ob.column
-    # Alias that refers to PK column in the projection → no sort.
     if name in output_names:
-        # Resolve alias back to source column when possible.
         src = _resolve_order_source_column(stmt, info, name)
         if src == info.pk_name:
             return False
         if src is not None:
             return src != info.pk_name
-        # Alias of an aggregate → sort.
         return True
 
     if name in info.col_names:
         return name != info.pk_name
 
-    # Allow ORDER BY alias / aggregate label already covered; else error.
     if name not in output_names:
         raise SQLSyntaxError(
             f"Unknown column {name!r} in ORDER BY "
@@ -1946,7 +1866,6 @@ def _plan_for(
     if info is None:
         raise UnknownTableError(f"Unknown table: {table_name!r}")
 
-    # No WHERE → must read every row.
     if where is None:
         return Plan(
             access_method=FULL_TABLE_SCAN,
@@ -1967,10 +1886,9 @@ def _plan_for(
     if isinstance(where, RangeWhere):
         return _finish_range(info, where, where)
 
-    # General expression: look at top-level AND conjuncts only.
     conjuncts = _top_level_conjuncts(where)
     if conjuncts is None:
-        # OR / NOT at the top → cannot push an access predicate safely.
+        # Top-level OR/NOT cannot drive an access predicate.
         return Plan(
             access_method=FULL_TABLE_SCAN,
             table=info.name,
@@ -1979,7 +1897,6 @@ def _plan_for(
             where_filter=where,
         )
 
-    # 1) PK equality among top-level AND parts.
     for part in conjuncts:
         eq = _equal_on(part, info.pk_name)
         if eq is not None and eq.value is not None:
@@ -2006,7 +1923,6 @@ def _plan_for(
                     and c.value == eq.value
                 )
             ]
-            # Legacy residual filters when every leftover is equality.
             filters = _residual_equals(residual)
             return Plan(
                 access_method=PK_POINT_LOOKUP,
@@ -2017,13 +1933,11 @@ def _plan_for(
                 where_filter=where,
             )
 
-    # 2) PK range from comparisons / BETWEEN on the PK.
     pk_range = _extract_pk_range(info.pk_name, conjuncts)
     if pk_range is not None:
         return _finish_range(info, pk_range, where)
 
-    # 3) Secondary index equality among top-level AND parts.
-    # NULL equality is unknown — never use INDEX_LOOKUP for it.
+    # NULL equality is unknown — never INDEX_LOOKUP for it.
     for part in conjuncts:
         for col in info.col_names:
             if col == info.pk_name:
@@ -2044,7 +1958,6 @@ def _plan_for(
                 where_filter=where,
             )
 
-    # 4) Full scan; keep a simple equality as condition when possible.
     condition: Optional[EqualWhere] = None
     filters: list[EqualWhere] = []
     if isinstance(where, EqualWhere):
@@ -2073,7 +1986,6 @@ def _finish_range(
     info, where_range: RangeWhere, full_where: WhereExpr
 ) -> Plan:
     if where_range.column != info.pk_name:
-        # Non-PK range cannot use the leaf order — full scan + filter.
         return Plan(
             access_method=FULL_TABLE_SCAN,
             table=info.name,
@@ -2082,11 +1994,8 @@ def _finish_range(
             where_filter=full_where,
         )
 
-    # Open-ended PK ranges fill the missing side with sentinel
-    # _PK_MIN / _PK_MAX so the executor can scan.  Those sentinels are
-    # not real keys — never compute width from them (that yields a
-    # near-2^63 nonsense estimate).  Without histograms, guess half
-    # the table for a one-sided predicate.
+    # Open-ended PK ranges use sentinels; do not estimate width from them
+    # (near-2^63 nonsense). Guess half the table for one-sided predicates.
     open_ended = (
         where_range.low == _PK_MIN or where_range.high == _PK_MAX
     )
@@ -2095,8 +2004,7 @@ def _finish_range(
     else:
         estimate = where_range.high - where_range.low + 1
 
-    # Always stay within [0, row_count] (empty table, inverted window,
-    # or key window wider than the table).
+    # Clamp estimate to [0, row_count].
     estimate = max(0, min(estimate, info.row_count))
 
     return Plan(
@@ -2174,7 +2082,6 @@ def _top_level_conjuncts(expr: WhereExpr) -> Optional[list[WhereExpr]]:
         if left is None or right is None:
             return None
         return left + right
-    # Leaf predicate.
     return [expr]
 
 
@@ -2236,7 +2143,6 @@ def _extract_pk_range(
             continue
 
         if isinstance(part, CompareWhere) and part.column == pk_name:
-            # != / <> and correlated placeholders are not constant range bounds.
             if part.op in ("!=", "<>") or isinstance(part.value, CorrParam):
                 continue
             if not isinstance(part.value, int) or isinstance(
@@ -2644,5 +2550,4 @@ def _format_join_plan_lines(plan: Plan) -> list[str]:
     if plan.estimated_groups is not None:
         lines.append(f"Estimated groups: ~{plan.estimated_groups}")
     return lines
-
 

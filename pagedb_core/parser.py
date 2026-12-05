@@ -1,39 +1,4 @@
-"""
-parser.py — turn a token list into a simple statement object.
-
-Supported shapes (keywords already uppercased by the tokenizer):
-
-    CREATE TABLE name (col TYPE [constraints], ...)
-    CREATE INDEX name ON table (column)
-    DROP TABLE name
-    DROP INDEX name
-    ALTER TABLE name ADD COLUMN col TYPE [constraints]
-    INSERT INTO name [(col, ...)] VALUES (v1, ...), (v2, ...), ...
-    SELECT [DISTINCT] * | col [AS alias] | literal [AS alias], ...
-        FROM name [alias]
-    SELECT * FROM name WHERE <expr>
-    SELECT ... FROM t1 [a] JOIN t2 [b] ON <cond> ...
-    SELECT COUNT(*) / COUNT([DISTINCT] col) / MIN / MAX / SUM / AVG
-        FROM name [WHERE ...]
-    SELECT ... [WHERE ...]
-        [GROUP BY col, ...] [HAVING ...]
-        [ORDER BY col|alias|agg [ASC|DESC]] [LIMIT n]
-    DELETE FROM name WHERE ...
-    UPDATE name SET col = value [, ...] WHERE ...
-    EXPLAIN <SELECT | UPDATE | DELETE statement>
-    BEGIN
-    COMMIT
-    ROLLBACK
-
-WHERE expressions support = != <> < <= > >=, IS NULL / IS NOT NULL,
-AND, OR, NOT, parentheses, IN (list), IN / NOT IN (SELECT ...),
-EXISTS / NOT EXISTS (SELECT ...), BETWEEN a AND b, LIKE with % / _
-on TEXT, and scalar subqueries (col <op> (SELECT ...)), including
-correlated forms that reference outer columns.  Scalar subqueries
-also work in the SELECT list and HAVING.  Precedence: NOT, then AND,
-then OR.  Simple legacy shapes still canonicalize to EqualWhere /
-RangeWhere / AndWhere so older planner tests keep working.
-"""
+"""Parse token lists into statement objects."""
 
 from dataclasses import dataclass, field
 from typing import Optional, Union
@@ -41,13 +6,7 @@ from typing import Optional, Union
 from pagedb_core.errors import SQLSyntaxError
 from pagedb_core.tokenizer import Token
 
-# SQL literal values we can put in rows / defaults / WHERE.
 LiteralValue = Union[None, int, float, str, bool]
-
-
-# ---------------------------------------------------------------------------
-# Statement / clause objects
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -230,7 +189,6 @@ class OrderBy:
 
     column: str
     direction: str  # "ASC" | "DESC"
-    # When set, ORDER BY used an aggregate expression (column is its label).
     aggregate: Optional["Aggregate"] = None
 
 
@@ -256,7 +214,6 @@ class SelectItem:
     aggregate: Optional[Aggregate] = None
     alias: Optional[str] = None
     subquery: Optional["Select"] = None
-    # When True, `literal` is the constant (None means SQL NULL).
     is_literal: bool = False
     literal: LiteralValue = None
 
@@ -287,7 +244,6 @@ class JoinClause:
     table: str
     alias: Optional[str]
     on: "WhereExpr"
-
 
 # Full WHERE tree (includes legacy EqualWhere / RangeWhere / AndWhere).
 WhereExpr = Union[
@@ -321,21 +277,16 @@ _AGG_FUNCS = frozenset({"COUNT", "MIN", "MAX", "SUM", "AVG"})
 class Select:
     table: str
     where: Optional[WhereClause]
-    # None means SELECT *; otherwise [(column, alias_or_None), ...].
     select_list: Optional[list[tuple[str, Optional[str]]]] = None
-    # None means SELECT * / columns; otherwise exactly one aggregate
-    # (legacy single-aggregate shape without GROUP BY).
+    # Legacy single-aggregate shape without GROUP BY.
     aggregate: Optional[Aggregate] = None
-    # Mixed column + aggregate projections (GROUP BY / multi-agg).
     select_items: Optional[list[SelectItem]] = None
     distinct: bool = False
     group_by: Optional[list[str]] = None
     having: Optional[WhereExpr] = None
     order_by: Optional[OrderBy] = None
     limit: Optional[int] = None
-    # Optional correlation name for the leftmost FROM table.
     table_alias: Optional[str] = None
-    # Zero or more JOIN clauses (left-deep chain).
     joins: list[JoinClause] = field(default_factory=list)
 
 
@@ -381,7 +332,6 @@ class Explain:
 
     statement: Union[Select, Update, Delete]
 
-
 Statement = Union[
     CreateTable,
     CreateIndex,
@@ -397,11 +347,6 @@ Statement = Union[
     Commit,
     Rollback,
 ]
-
-
-# ---------------------------------------------------------------------------
-# Tiny helper that walks the token list
-# ---------------------------------------------------------------------------
 
 
 class _Cursor:
@@ -443,11 +388,6 @@ class _Cursor:
 
     def expect_keyword(self, word: str) -> Token:
         return self.expect("KEYWORD", word)
-
-
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
 
 
 def parse(tokens: list[Token]) -> Statement:
@@ -495,11 +435,6 @@ def parse(tokens: list[Token]) -> Statement:
     return stmt
 
 
-# ---------------------------------------------------------------------------
-# Individual statement parsers
-# ---------------------------------------------------------------------------
-
-
 def _parse_explain(cur: _Cursor) -> Explain:
     """EXPLAIN followed by a SELECT, UPDATE, or DELETE statement."""
     cur.expect_keyword("EXPLAIN")
@@ -543,7 +478,6 @@ def _parse_create(cur: _Cursor) -> Union[CreateTable, CreateIndex]:
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "INDEX":
         return _parse_create_index(cur)
     return _parse_create_table(cur)
-
 
 _COLUMN_TYPES = ("INT", "TEXT", "REAL", "BOOLEAN")
 
@@ -606,12 +540,11 @@ def _parse_create_table(cur: _Cursor) -> CreateTable:
     if len(set(names)) != len(names):
         raise SQLSyntaxError("CREATE TABLE has duplicate column names")
 
-    # Design rule: first column is the integer primary key.
+    # First column is the integer primary key.
     if columns[0].col_type != "INT":
         raise SQLSyntaxError(
             "First column must be INT (it is the primary key)"
         )
-    # Primary key is implicitly NOT NULL + unique.
     columns[0].not_null = True
 
     return CreateTable(name=name, columns=columns)
@@ -775,11 +708,9 @@ def _parse_select(cur: _Cursor) -> Select:
         aggs = [it for it in items if it.aggregate is not None]
 
         if aggs and plain:
-            # Mixed projection — requires GROUP BY later.
             select_items = items
         elif len(aggs) == 1 and not plain:
             aggregate = aggs[0].aggregate
-            # Keep alias visible via select_items when AS was used.
             if aggs[0].alias is not None:
                 select_items = items
         elif len(aggs) > 1 and not plain:
@@ -787,8 +718,6 @@ def _parse_select(cur: _Cursor) -> Select:
         elif any(
             it.subquery is not None or it.is_literal for it in items
         ):
-            # Scalar subquery / literal in the SELECT list — keep
-            # SelectItem form (select_list is column tuples only).
             select_items = items
         else:
             select_list = [(it.column or "", it.alias) for it in plain]
@@ -838,7 +767,6 @@ def _parse_select(cur: _Cursor) -> Select:
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "LIMIT":
         limit = _parse_limit(cur)
 
-    # Mixed columns + aggregates need GROUP BY (literals are constants).
     if select_items is not None:
         has_plain = any(
             it.aggregate is None and not it.is_literal
@@ -850,7 +778,6 @@ def _parse_select(cur: _Cursor) -> Select:
                 "Cannot mix aggregates with plain columns without GROUP BY"
             )
 
-    # Single global aggregate (one row): ORDER BY is not meaningful.
     if (
         aggregate is not None
         and group_by is None
@@ -861,7 +788,6 @@ def _parse_select(cur: _Cursor) -> Select:
             "ORDER BY cannot be used with aggregates"
         )
 
-    # Multi-aggregate without GROUP BY is one result row — same rule.
     if (
         select_items is not None
         and group_by is None
@@ -1069,7 +995,6 @@ def _parse_aggregate(cur: _Cursor) -> Aggregate:
         cur.expect("RPAREN")
         return Aggregate(func="COUNT", column=col, distinct=distinct)
 
-    # MIN / MAX / SUM / AVG need a column name (no DISTINCT).
     col = _parse_column_ref(cur)
     cur.expect("RPAREN")
     return Aggregate(func=func, column=col)
@@ -1155,7 +1080,6 @@ def _parse_having_predicate(cur: _Cursor) -> WhereExpr:
         value = _parse_literal(cur)
         return AggCompareWhere(aggregate=agg, op=op, value=value)
 
-    # Group-key / alias comparison (same shapes as WHERE on a column).
     col = _parse_column_ref(cur)
 
     nxt = cur.peek()
@@ -1187,7 +1111,6 @@ def _parse_having_predicate(cur: _Cursor) -> WhereExpr:
     assert isinstance(op, str)
     if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
         raise SQLSyntaxError(f"Unsupported HAVING operator {op!r}")
-    # Subquery, literal, or another column.
     if _peek_subquery(cur):
         return CompareSubqueryWhere(
             column=col, op=op, subquery=_parse_subquery(cur)
@@ -1297,11 +1220,6 @@ def _parse_update(cur: _Cursor) -> Update:
     return Update(table=table, assignments=assignments, where=where)
 
 
-# ---------------------------------------------------------------------------
-# WHERE expression parser (OR < AND < NOT < predicate)
-# ---------------------------------------------------------------------------
-
-
 def _parse_where(cur: _Cursor) -> WhereClause:
     cur.expect_keyword("WHERE")
     expr = _parse_or_expr(cur)
@@ -1396,7 +1314,6 @@ def _parse_predicate(cur: _Cursor) -> WhereExpr:
     if op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
         raise SQLSyntaxError(f"Unsupported WHERE operator {op!r}")
 
-    # Right-hand side: scalar subquery, column, or literal.
     if _peek_subquery(cur):
         return CompareSubqueryWhere(
             column=col, op=op, subquery=_parse_subquery(cur)
@@ -1418,7 +1335,6 @@ def _parse_in(
 ) -> Union[InWhere, InSubqueryWhere]:
     cur.expect_keyword("IN")
     cur.expect("LPAREN")
-    # IN (SELECT ...) / NOT IN (SELECT ...)
     nxt = cur.peek()
     if nxt is not None and nxt.kind == "KEYWORD" and nxt.value == "SELECT":
         stmt = _parse_select(cur)
@@ -1486,16 +1402,11 @@ def _as_equal(expr: WhereExpr) -> Optional[EqualWhere]:
 
 
 def _canonicalize_where(expr: WhereExpr) -> WhereClause:
-    """
-    Collapse common shapes back to EqualWhere / RangeWhere / AndWhere
-    so Day 12 / Day 20 tests keep seeing the same objects.
-    """
-    # Single equality.
+    """Collapse common shapes to EqualWhere / RangeWhere / AndWhere for existing tests."""
     eq = _as_equal(expr)
     if eq is not None:
         return eq
 
-    # Flat AND of only equalities → AndWhere (or EqualWhere if one).
     if isinstance(expr, BoolAnd):
         parts = _flatten_bool_and(expr)
         equals: list[EqualWhere] = []
@@ -1511,7 +1422,6 @@ def _canonicalize_where(expr: WhereExpr) -> WhereClause:
                 return equals[0]
             return AndWhere(conditions=equals)
 
-        # Classic inclusive PK range: col >= lo AND col <= hi
         if len(parts) == 2:
             range_where = _try_classic_range(parts[0], parts[1])
             if range_where is not None:

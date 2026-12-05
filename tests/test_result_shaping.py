@@ -1,10 +1,6 @@
-"""
-Tests for result shaping (Day 23): DISTINCT, SUM/AVG, GROUP BY, HAVING.
+"""Tests for DISTINCT, SUM/AVG, GROUP BY, HAVING.
 
-Covers parse/plan/execute, NULL and empty-table edges, NULL group keys,
-EXPLAIN GROUP/SORT steps, and a fixed-seed randomized check against a
-Python reference (collections / itertools).  Suites over 5 seconds are
-marked @pytest.mark.slow.
+Suites over 5 seconds are marked @pytest.mark.slow.
 """
 
 from __future__ import annotations
@@ -37,11 +33,6 @@ from pagedb_core.planner import (
 )
 from pagedb_core.tokenizer import tokenize
 from pagedb_core.wal import wal_path_for
-
-
-# ---------------------------------------------------------------------------
-# Tokenizer / parser
-# ---------------------------------------------------------------------------
 
 
 class TestResultShapingParser(unittest.TestCase):
@@ -126,11 +117,6 @@ class TestResultShapingParser(unittest.TestCase):
         self.assertTrue("order" in msg or "aggregate" in msg)
 
 
-# ---------------------------------------------------------------------------
-# Planner / EXPLAIN
-# ---------------------------------------------------------------------------
-
-
 class TestResultShapingPlanner(unittest.TestCase):
     def setUp(self):
         self.info = TableInfo(
@@ -213,11 +199,6 @@ class TestResultShapingPlanner(unittest.TestCase):
             self.assertEqual(plan.access_method, FULL_TABLE_SCAN)
             text = "\n".join(format_plan_lines(plan))
             self.assertIn("Aggregate:", text)
-
-
-# ---------------------------------------------------------------------------
-# Integration
-# ---------------------------------------------------------------------------
 
 
 class TestResultShapingExecution(unittest.TestCase):
@@ -445,11 +426,6 @@ class TestResultShapingExecution(unittest.TestCase):
             db.close()
 
 
-# ---------------------------------------------------------------------------
-# Randomized reference (collections / itertools)
-# ---------------------------------------------------------------------------
-
-
 def _ref_group_sum(
     rows: list[tuple],
     city_i: int,
@@ -586,7 +562,6 @@ class TestResultShapingRandomized(unittest.TestCase):
             )
         finally:
             db.close()
-
 
 if __name__ == "__main__":
     unittest.main()

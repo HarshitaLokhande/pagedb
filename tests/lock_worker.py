@@ -1,17 +1,6 @@
-"""
-lock_worker.py — subprocess helper for single-writer file-lock tests.
+"""Subprocess helper for single-writer file-lock tests.
 
-Modes
------
-hold   — open the database, print READY, wait for a newline on stdin,
-         then close cleanly.  Parent can try (and fail) to open while
-         we hold the lock.
-crash  — open the database, print READY, then hard-exit with os._exit(1).
-         Parent waits for us to die, then must be able to open again
-         (OS releases the lock when the process dies).
-
-Usage:
-  python lock_worker.py <db_path> <mode>
+Usage: python lock_worker.py <db_path> <mode>
 """
 
 from __future__ import annotations
@@ -56,7 +45,6 @@ def main(argv: list[str]) -> None:
     else:
         print(f"Unknown mode: {mode!r}", file=sys.stderr)
         sys.exit(2)
-
 
 if __name__ == "__main__":
     main(sys.argv)

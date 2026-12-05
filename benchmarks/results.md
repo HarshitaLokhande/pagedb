@@ -38,7 +38,7 @@ Compares packing against the old fixed 100-byte slot layout
 ## How to read these
 
 - **Bulk insert (autocommit)** — one SQL INSERT per row, each ending in its
-  own WAL commit + fsync.  This is the Day 5 baseline ("before").
+  own WAL commit + fsync (autocommit baseline).
 - **Bulk insert (batched txn)** — same 100,000 rows, but grouped into
   `BEGIN` ... 1,000 inserts ... `COMMIT` batches.  One fsync per batch
   ("after" transactions).

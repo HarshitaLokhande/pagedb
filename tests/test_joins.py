@@ -1,8 +1,4 @@
-"""
-Tests for joins (Day 24): INNER / LEFT JOIN, aliases, qualified columns,
-planner algorithms (INDEX_NESTED_LOOP / NESTED_LOOP / HASH_JOIN),
-WHERE pushdown, GROUP BY / HAVING / ORDER BY / LIMIT on joined rows,
-EXPLAIN shape, and a fixed-seed randomized check vs a Python reference.
+"""Tests for INNER / LEFT JOIN, aliases, and join planner paths.
 
 Suites over 5 seconds are marked @pytest.mark.slow.
 """
@@ -44,11 +40,6 @@ def _cleanup(path: str) -> None:
             os.remove(p)
         except OSError:
             pass
-
-
-# ---------------------------------------------------------------------------
-# Tokenizer / parser
-# ---------------------------------------------------------------------------
 
 
 class TestJoinParser(unittest.TestCase):
@@ -114,11 +105,6 @@ class TestJoinParser(unittest.TestCase):
         self.assertEqual(stmt.joins[0].join_type, "INNER")
         self.assertEqual(stmt.joins[2].join_type, "LEFT")
         self.assertEqual(stmt.joins[2].table, "d")
-
-
-# ---------------------------------------------------------------------------
-# Planner / EXPLAIN
-# ---------------------------------------------------------------------------
 
 
 class TestJoinPlanner(unittest.TestCase):
@@ -269,11 +255,6 @@ class TestJoinPlanner(unittest.TestCase):
             self.assertIn("orders", text)
         finally:
             db.close()
-
-
-# ---------------------------------------------------------------------------
-# Execute — correctness
-# ---------------------------------------------------------------------------
 
 
 class TestJoinExecute(unittest.TestCase):
@@ -500,11 +481,6 @@ class TestJoinExecute(unittest.TestCase):
             db.close()
 
 
-# ---------------------------------------------------------------------------
-# Randomized vs Python reference
-# ---------------------------------------------------------------------------
-
-
 def _ref_inner_join(users, orders):
     out = []
     for uid, name, city in users:
@@ -647,7 +623,6 @@ class TestJoinRandomReference(unittest.TestCase):
     def test_random_larger_slow(self):
         for seed in (99, 100, 101):
             self._run_seed(seed, n_users=40, n_orders=120)
-
 
 if __name__ == "__main__":
     unittest.main()

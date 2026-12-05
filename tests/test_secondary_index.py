@@ -1,9 +1,6 @@
-"""
-Secondary indexes — storage and maintenance (Day 19).
+"""Secondary index storage and maintenance.
 
-CREATE / DROP INDEX, catalog persistence, index_lookup, and keeping
-indexes in sync on INSERT / UPDATE / DELETE (including rollback,
-reopen, and crash recovery). Planner use of indexes is Day 20.
+Planner use of indexes is tested in test_index_planner.py.
 """
 
 from __future__ import annotations
@@ -96,10 +93,6 @@ class TestSecondaryIndex(unittest.TestCase):
                 except OSError:
                     pass
 
-    # ------------------------------------------------------------------
-    # CREATE on empty / non-empty
-    # ------------------------------------------------------------------
-
     def test_create_index_on_empty_table(self) -> None:
         db = Database(self.path)
         try:
@@ -125,10 +118,6 @@ class TestSecondaryIndex(unittest.TestCase):
             self.assertEqual(db.index_lookup("idx_name", "Zed"), [])
         finally:
             db.close()
-
-    # ------------------------------------------------------------------
-    # Lookup after insert / update / delete
-    # ------------------------------------------------------------------
 
     def test_lookup_after_insert(self) -> None:
         db = Database(self.path)
@@ -180,10 +169,6 @@ class TestSecondaryIndex(unittest.TestCase):
         finally:
             db.close()
 
-    # ------------------------------------------------------------------
-    # ROLLBACK
-    # ------------------------------------------------------------------
-
     def test_rollback_undoes_insert_index_entry(self) -> None:
         db = Database(self.path)
         try:
@@ -232,10 +217,6 @@ class TestSecondaryIndex(unittest.TestCase):
             self.assertEqual(db.index_lookup("idx_name", "Alice"), [1])
         finally:
             db.close()
-
-    # ------------------------------------------------------------------
-    # Reopen + crash recovery
-    # ------------------------------------------------------------------
 
     def test_reopen_restores_indexes(self) -> None:
         db = Database(self.path)
@@ -296,10 +277,6 @@ class TestSecondaryIndex(unittest.TestCase):
         finally:
             db2.close()
 
-    # ------------------------------------------------------------------
-    # DROP
-    # ------------------------------------------------------------------
-
     def test_drop_index(self) -> None:
         db = Database(self.path)
         try:
@@ -320,10 +297,6 @@ class TestSecondaryIndex(unittest.TestCase):
             self.assertEqual(db.index_lookup("idx_name", "Alice"), [1])
         finally:
             db.close()
-
-    # ------------------------------------------------------------------
-    # Errors
-    # ------------------------------------------------------------------
 
     def test_create_index_unknown_table(self) -> None:
         db = Database(self.path)
@@ -416,10 +389,6 @@ class TestSecondaryIndex(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             Database(self.path)
         self.assertIn("unsupported file format version", str(ctx.exception).lower())
-
-    # ------------------------------------------------------------------
-    # Randomized vs full scan (fixed seeds)
-    # ------------------------------------------------------------------
 
     def _truth_pks(self, db: Database, table: str, column: str, value) -> list[int]:
         """Full-scan ground truth: PKs whose column equals value."""

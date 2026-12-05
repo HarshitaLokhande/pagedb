@@ -1,6 +1,4 @@
-"""
-Tests for BEGIN / COMMIT / ROLLBACK transactions.
-"""
+"""Tests for BEGIN / COMMIT / ROLLBACK."""
 
 import os
 import tempfile
@@ -54,10 +52,6 @@ class TestTransactions(unittest.TestCase):
                 except OSError:
                     pass
 
-    # ------------------------------------------------------------------
-    # Autocommit (old behavior) stays the same
-    # ------------------------------------------------------------------
-
     def test_autocommit_outside_transaction_unchanged(self):
         """Without BEGIN, each INSERT commits on its own and survives reopen."""
         db = Database(self.path)
@@ -73,10 +67,6 @@ class TestTransactions(unittest.TestCase):
             self.assertEqual(result["rows"], [(1, "Alice")])
         finally:
             db2.close()
-
-    # ------------------------------------------------------------------
-    # COMMIT persists
-    # ------------------------------------------------------------------
 
     def test_commit_persists_inserts(self):
         db = Database(self.path)
@@ -112,10 +102,6 @@ class TestTransactions(unittest.TestCase):
             self.assertEqual(result["rows"], [(1, "x")])
         finally:
             db2.close()
-
-    # ------------------------------------------------------------------
-    # ROLLBACK undoes changes
-    # ------------------------------------------------------------------
 
     def test_rollback_undoes_inserts(self):
         db = Database(self.path)
@@ -161,10 +147,6 @@ class TestTransactions(unittest.TestCase):
         finally:
             db2.close()
 
-    # ------------------------------------------------------------------
-    # Reads see own uncommitted changes
-    # ------------------------------------------------------------------
-
     def test_reads_see_own_uncommitted_changes(self):
         db = Database(self.path)
         try:
@@ -181,10 +163,6 @@ class TestTransactions(unittest.TestCase):
             self.assertEqual(result["rows"], [])
         finally:
             db.close()
-
-    # ------------------------------------------------------------------
-    # Nested / mismatched transaction commands
-    # ------------------------------------------------------------------
 
     def test_nested_begin_raises(self):
         db = Database(self.path)
@@ -211,10 +189,6 @@ class TestTransactions(unittest.TestCase):
                 db.execute("ROLLBACK")
         finally:
             db.close()
-
-    # ------------------------------------------------------------------
-    # Crash with an open transaction is discarded
-    # ------------------------------------------------------------------
 
     def test_crash_with_open_transaction_is_discarded(self):
         """
@@ -255,7 +229,6 @@ class TestTransactions(unittest.TestCase):
                 db2.execute("SELECT * FROM ghost")
         finally:
             db2.close()
-
 
 if __name__ == "__main__":
     unittest.main()

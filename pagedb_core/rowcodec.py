@@ -1,19 +1,4 @@
-"""
-rowcodec.py — pack / unpack the non-key columns into B+ tree value bytes.
-
-The primary key (first INT column) is stored as the B+ tree *key*.
-Everything else is packed into the *value*, which may be at most
-MAX_VALUE_SIZE (1000) bytes.
-
-Format (file format version 7+):
-    stored_count   uint8   — how many non-key values follow
-    for each value:
-        tag + payload (NULL / INT / TEXT / REAL / BOOLEAN)
-
-ALTER TABLE ADD COLUMN leaves old rows alone.  Readers decode
-`stored_count` fields from the blob and fill any newer columns from
-DEFAULT / NULL using the catalog schema.
-"""
+"""Pack / unpack non-key columns into B+ tree value bytes."""
 
 import struct
 from typing import Union
@@ -21,7 +6,6 @@ from typing import Union
 from pagedb_core.btree import MAX_VALUE_SIZE
 from pagedb_core.errors import ValueTooLongError
 
-# One-byte type tags inside the value blob.
 _TAG_NULL = 0
 _TAG_INT = 1
 _TAG_TEXT = 2

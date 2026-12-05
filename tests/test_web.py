@@ -1,8 +1,4 @@
-"""
-Tests for the Flask web UI and B+ tree structure export.
-
-Uses Flask's test client — we never start a real HTTP server here.
-"""
+"""Tests for the Flask web UI and B+ tree SVG export."""
 
 import io
 import os

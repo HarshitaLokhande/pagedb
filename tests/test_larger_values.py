@@ -1,10 +1,4 @@
-"""
-Tests for larger value sizes (step 4c).
-
-MAX_VALUE_SIZE is raised to 1,000 bytes.  Leaves must still split / merge /
-borrow correctly when they hold only a few large records, and the SQL
-TEXT limit must follow the same budget.
-"""
+"""Tests for larger value sizes (up to MAX_VALUE_SIZE)."""
 
 import os
 import random
@@ -65,10 +59,6 @@ class TestLargerValues(unittest.TestCase):
             page_num = next_leaf
         return counts
 
-    # ------------------------------------------------------------------
-    # Constants sanity
-    # ------------------------------------------------------------------
-
     def test_max_value_size_is_1000(self):
         self.assertEqual(MAX_VALUE_SIZE, 1000)
 
@@ -78,10 +68,6 @@ class TestLargerValues(unittest.TestCase):
         self.assertGreater(LEAF_MIN_BYTES, 0)
         # At least a few max-sized records fit (we exercise 3 below).
         self.assertGreaterEqual(max_leaf_keys(MAX_VALUE_SIZE), 3)
-
-    # ------------------------------------------------------------------
-    # 1,000-byte value OK; 1,001-byte value errors clearly
-    # ------------------------------------------------------------------
 
     def test_1000_byte_value_inserts_and_searches(self):
         pager, tree = self._open_tree()
@@ -105,10 +91,6 @@ class TestLargerValues(unittest.TestCase):
             self.assertIn(str(MAX_VALUE_SIZE), msg)
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Leaves with only ~3 large records: split and merge
-    # ------------------------------------------------------------------
 
     def test_three_large_records_split_correctly(self):
         """
@@ -183,10 +165,6 @@ class TestLargerValues(unittest.TestCase):
             tree.check_invariants()
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Mixed sizes up to 1,000 bytes — randomized dict comparison
-    # ------------------------------------------------------------------
 
     def _assert_tree_matches_dict(self, tree: BPlusTree, reference: dict):
         for key, value in reference.items():
@@ -266,10 +244,6 @@ class TestLargerValues(unittest.TestCase):
             with self.subTest(seed=seed):
                 self._run_randomized_dict_compare(seed)
 
-    # ------------------------------------------------------------------
-    # SQL TEXT limit follows MAX_VALUE_SIZE
-    # ------------------------------------------------------------------
-
     def test_sql_text_near_limit_works(self):
         """A TEXT field that still fits in the row budget must insert."""
         db = Database(self.path)
@@ -327,7 +301,6 @@ class TestLargerValues(unittest.TestCase):
             self.assertEqual(rows, [(1, text)])
         finally:
             db.close()
-
 
 if __name__ == "__main__":
     unittest.main()

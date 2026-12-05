@@ -1,11 +1,4 @@
-"""
-Secondary indexes in the query planner / executor (Day 20).
-
-Covers: INDEX_LOOKUP plan choice for SELECT / UPDATE / DELETE, EXPLAIN
-text, results identical with and without an index, residual AND filters,
-PK winning over an index, rollback / reopen, hash-collision safety, and
-a large with/without-index comparison marked slow.
-"""
+"""Secondary indexes in the query planner / executor."""
 
 from __future__ import annotations
 
@@ -422,7 +415,6 @@ class TestIndexPlannerIntegration(unittest.TestCase):
                 self.assertEqual(sorted(got), sorted(without[name]))
         finally:
             db.close()
-
 
 if __name__ == "__main__":
     unittest.main()

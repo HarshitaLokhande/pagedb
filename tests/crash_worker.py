@@ -1,31 +1,6 @@
-"""
-crash_worker.py — subprocess helper for real crash-recovery tests.
+"""Subprocess helper for real crash-recovery tests.
 
-This script opens a Database, runs a little SQL, then hard-exits with
-os._exit(1) at a chosen point.  os._exit skips Python cleanup (no
-flush-on-close, no atexit handlers), which is closer to a real crash
-than db.close().
-
-Usage:
-  python crash_worker.py <db_path> <crash_point>
-
-Crash points
-------------
-after_autocommit  — CREATE + INSERT (autocommit), then hard-exit.
-                    Committed rows must survive reopen.
-mid_transaction   — CREATE + INSERT, BEGIN + more INSERTs, then hard-exit
-                    before COMMIT.  Uncommitted rows must disappear.
-after_wal_commit  — BEGIN + INSERT + COMMIT, but PAGEDB_CRASH_AT tells
-                    the pager to die after the WAL commit marker and
-                    before flushing dirty pages to the main .db file.
-                    Recovery must redo the committed pages on reopen.
-torn_wal          — After some durable rows exist, set PAGEDB_CRASH_AT
-                    so the next WAL append writes only half a record and
-                    exits.  Recovery must ignore the torn tail.
-after_drop_table  — CREATE two tables, DROP one (autocommit), hard-exit.
-                    Dropped table must stay gone; other table survives.
-mid_drop_table    — BEGIN, DROP TABLE, hard-exit before COMMIT.
-                    Uncommitted DROP must be undone on reopen.
+Usage: python crash_worker.py <db_path> <crash_point>
 """
 
 from __future__ import annotations
@@ -125,7 +100,6 @@ def run_mid_drop_table(db_path: str) -> None:
     db.execute("DROP TABLE doomed")
     _die()
 
-
 _HANDLERS = {
     "after_autocommit": run_after_autocommit,
     "mid_transaction": run_mid_transaction,
@@ -154,7 +128,6 @@ def main(argv: list[str]) -> None:
     # Clear any leftover hook from the parent environment.
     os.environ.pop("PAGEDB_CRASH_AT", None)
     handler(db_path)
-
 
 if __name__ == "__main__":
     main(sys.argv)

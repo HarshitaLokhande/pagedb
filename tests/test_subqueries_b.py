@@ -1,11 +1,4 @@
-"""
-Tests for EXISTS / NOT EXISTS and correlated subqueries (Day 26 / 5b).
-
-Covers: EXISTS / NOT EXISTS in SELECT / UPDATE / DELETE WHERE,
-correlated IN / NOT IN / scalar / EXISTS, NULL and empty semantics,
-index vs full-scan plans (same results), nesting up to 2 levels,
-joins with correlated WHERE, rollback, EXPLAIN markers, and a
-fixed-seed randomized check vs a Python reference.
+"""Tests for EXISTS / NOT EXISTS and correlated subqueries.
 
 Suites over 5 seconds are marked @pytest.mark.slow.
 """
@@ -54,11 +47,6 @@ class _DbTest(unittest.TestCase):
         _cleanup(self.path)
 
 
-# ---------------------------------------------------------------------------
-# Parser
-# ---------------------------------------------------------------------------
-
-
 class TestExistsParser(unittest.TestCase):
     def test_exists(self):
         stmt = parse(
@@ -89,11 +77,6 @@ class TestExistsParser(unittest.TestCase):
             self.assertIsInstance(where, NotWhere)
             self.assertIsInstance(where.expr, ExistsWhere)
             self.assertFalse(where.expr.negated)
-
-
-# ---------------------------------------------------------------------------
-# Uncorrelated EXISTS
-# ---------------------------------------------------------------------------
 
 
 class TestExistsUncorrelated(_DbTest):
@@ -166,11 +149,6 @@ class TestExistsUncorrelated(_DbTest):
             "SELECT name FROM users ORDER BY id"
         )["rows"]
         self.assertEqual(rows, [("Ada",), ("Cid",)])
-
-
-# ---------------------------------------------------------------------------
-# Correlated EXISTS / IN / scalar
-# ---------------------------------------------------------------------------
 
 
 class TestCorrelated(_DbTest):
@@ -295,11 +273,6 @@ class TestCorrelated(_DbTest):
         )
 
 
-# ---------------------------------------------------------------------------
-# Index vs scan (same results, different plan)
-# ---------------------------------------------------------------------------
-
-
 class TestCorrelatedIndexPlan(_DbTest):
     def _seed(self, with_index: bool):
         self.db.execute("CREATE TABLE users (id INT, name TEXT)")
@@ -392,11 +365,6 @@ class TestCorrelatedIndexPlan(_DbTest):
         text = "\n".join(result["lines"]).lower()
         self.assertIn("uncorrelated, cached", text)
         self.assertFalse(result["plan"].subqueries[0].correlated)
-
-
-# ---------------------------------------------------------------------------
-# Nesting, joins, rollback, snapshot
-# ---------------------------------------------------------------------------
 
 
 class TestNestingJoinsRollback(_DbTest):
@@ -499,11 +467,6 @@ class TestNestingJoinsRollback(_DbTest):
             "SELECT id, flag FROM t ORDER BY id"
         )["rows"]
         self.assertEqual(rows, [(1, 1), (2, 1), (3, 1)])
-
-
-# ---------------------------------------------------------------------------
-# SELECT literals (EXISTS / NOT EXISTS and normal SELECT lists)
-# ---------------------------------------------------------------------------
 
 
 class TestSelectLiterals(_DbTest):
@@ -663,11 +626,6 @@ class TestSelectLiterals(_DbTest):
         )
 
 
-# ---------------------------------------------------------------------------
-# Randomized reference
-# ---------------------------------------------------------------------------
-
-
 def _ref_exists(orders_for_user: list) -> bool:
     return len(orders_for_user) > 0
 
@@ -767,7 +725,6 @@ class TestCorrelatedRandomReference(_DbTest):
     def test_random_larger_slow(self):
         for seed in (99, 100, 101):
             self._run_seed(seed, n_users=50, n_orders=100)
-
 
 if __name__ == "__main__":
     unittest.main()

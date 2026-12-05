@@ -1,18 +1,4 @@
-"""
-executor.py — run parsed SQL statements against open B+ trees.
-
-The Database owns the catalog and open trees; this module focuses on
-"given a statement and a table schema + tree, do the work."
-
-SELECT / UPDATE / DELETE go through the planner first.  The plan's
-access_method decides how we read rows, so EXPLAIN always matches
-what really runs.  After every access-path fetch, the full WHERE
-expression (when present) is re-checked on each row.
-
-Secondary indexes (Day 19) are maintained here on INSERT / UPDATE /
-DELETE; CREATE INDEX / DROP INDEX / DROP TABLE / ALTER TABLE are
-handled via Database callbacks.
-"""
+"""Execute planned SQL statements against open B+ trees."""
 
 from __future__ import annotations
 
@@ -110,7 +96,6 @@ class SubqueryRuntime:
     indexes: dict
     index_trees: dict
 
-
 from pagedb_core.rowcodec import decode_row, encode_row
 
 
@@ -137,12 +122,11 @@ class TableInfo:
         self.root_page = root_page
         self.row_count = row_count
         self.schema_version = schema_version
-        # Column names that reject NULL (PK is always included).
         self.not_null: set[str] = set(not_null or [])
         if columns:
             self.not_null.add(columns[0][0])
         self.unique_cols: set[str] = set(unique_cols or [])
-        # Presence in this dict means the column has a DEFAULT (value may be NULL).
+        # Presence means the column has a DEFAULT (value may be NULL).
         self.defaults: dict[str, LiteralValue] = dict(defaults or {})
 
     @property
@@ -388,7 +372,6 @@ def _enforce_unique(
     if value is None:
         return
     if column not in info.unique_cols and column != info.pk_name:
-        # Still check is_unique indexes (auto-created for UNIQUE).
         pass
     for idx in _indexes_on_table(indexes, info.name):
         if not idx.is_unique or idx.column != column:
@@ -413,7 +396,6 @@ def _enforce_unique(
         return
 
     if column in info.unique_cols:
-        # Fallback full scan if index missing (should not happen).
         table_tree = trees[info.name]
         col_index = info.col_names.index(column)
         for pk, raw in table_tree.range_scan(-(2**63), 2**63 - 1):
@@ -598,7 +580,6 @@ def _materialize_subqueries(
     uncorrelated subqueries are materialized before their parent.
     """
     for sq in plan.subqueries:
-        # Depth-first: nested plans first.
         _materialize_subqueries(
             sq.plan, tables, trees, indexes, index_trees
         )
@@ -671,7 +652,7 @@ def _run_subquery_rows(
     if sq.kind == "exists" or stop_after is not None:
         info = _get_table(tables, sq.select.table)
         tree = trees[sq.select.table]
-        # EXISTS ignores projection; stop at the first qualifying row.
+        # EXISTS stops at the first qualifying row.
         if (
             plan.access_method in (ROW_COUNT, PK_FIRST, PK_LAST)
             or _uses_hash_aggregate(plan)
@@ -973,7 +954,6 @@ def _execute_planned_select(
     tree = trees[stmt.table]
     row_corr = stmt.table_alias if stmt.table_alias is not None else stmt.table
 
-    # GROUP BY / multi-aggregate hash path (same plan object as EXPLAIN).
     if _uses_hash_aggregate(plan):
         pairs = _fetch_pairs(
             plan,
@@ -1020,7 +1000,6 @@ def _execute_planned_select(
 
     rows = [_decode_full_row(info, k, v) for k, v in pairs]
 
-    # ORDER BY on a real table column (before projection / DISTINCT).
     if plan.order_by is not None and plan.order_by.column in info.col_names:
         if plan.needs_sort:
             col_index = info.col_names.index(plan.order_by.column)
@@ -1039,7 +1018,6 @@ def _execute_planned_select(
     if plan.distinct:
         projected = _distinct_rows(projected)
 
-    # ORDER BY alias (not a base table column name).
     if (
         plan.order_by is not None
         and plan.order_by.column not in info.col_names
@@ -1067,9 +1045,7 @@ def _project_rows(
     """Project SELECT list / select_items (including scalar subqueries)."""
     items = plan.select_items if plan.select_items is not None else None
     if items is not None:
-        # Plain columns / literals / scalar subqueries (no GROUP BY).
         if any(it.aggregate is not None for it in items):
-            # Aggregates go through the group path; should not land here.
             raise SQLSyntaxError(
                 "Internal error: aggregate select_items in plain project"
             )
@@ -1153,10 +1129,8 @@ def _exec_join_select(
             )
         ]
 
-    # Stable set of all qualified columns in join order.
     all_cols: list[str] = []
     for corr in plan.join_order:
-        # Find table for corr
         tname = plan.table if corr == left_corr else None
         if tname is None:
             for jp in plan.joins:
@@ -1194,8 +1168,6 @@ def _exec_join_select(
     if plan.aggregate is not None and plan.group_by is None:
         return _exec_aggregate_over_rows(plan_stmt, plan, shim, tuple_rows)
 
-    # ORDER BY on base (qualified) columns before projection — same as
-    # single-table SELECT.
     if (
         plan.order_by is not None
         and plan.order_by.column in shim.col_names
@@ -1213,7 +1185,6 @@ def _exec_join_select(
     if plan.distinct:
         projected = _distinct_rows(projected)
 
-    # ORDER BY alias (not a base qualified column).
     if (
         plan.order_by is not None
         and plan.order_by.column not in shim.col_names
@@ -1400,7 +1371,6 @@ def _index_nested_loop(
                     }
                 )
         else:
-            # Forced INL without usable index — scan filter by key.
             for right in _load_right_dicts(
                 jp, tables, trees, indexes, index_trees
             ):
@@ -1408,7 +1378,6 @@ def _index_nested_loop(
                     candidates.append(right)
 
         for right in candidates:
-            # Re-check full ON + pushdown (pushdown already in scan when used).
             if jp.pushed_where is not None:
                 if not _eval_where_on_map(jp.pushed_where, right):
                     continue
@@ -1465,7 +1434,6 @@ def _hash_join(
                 )
         return out
 
-    # Build left, probe right (INNER only in practice for LEFT).
     buckets = {}
     for left in left_rows:
         kv = key_val(left, jp.left_key)
@@ -1499,8 +1467,6 @@ def _eval_where_on_map(
 ) -> bool:
     if expr is None:
         return True
-    # Adapt map → parallel col_names / tuple for the existing evaluator.
-    # Joined rows already use qualified keys — that map is the outer_env.
     cols = list(row.keys())
     tup = tuple(row[c] for c in cols)
     return eval_where(
@@ -1519,7 +1485,6 @@ def _project_join_rows(
     rows: list[tuple],
 ) -> tuple[list[tuple], list[str]]:
     if stmt.select_list is None and stmt.select_items is None:
-        # SELECT * — disambiguate duplicate bare names.
         bare_counts: dict[str, int] = {}
         for c in shim.col_names:
             bare = _bare_output_name(c)
@@ -1532,7 +1497,6 @@ def _project_join_rows(
         return [tuple(row[i] for i in indices) for row in rows], out_cols
 
     if stmt.select_items is not None:
-        # Should be handled by group path; plain items only.
         items = [it for it in stmt.select_items if it.aggregate is None]
         out_cols = [
             select_item_label(it, bare_column=True) for it in items
@@ -1556,7 +1520,6 @@ def _project_join_rows(
         if col in shim.col_names:
             indices.append(shim.col_names.index(col))
         else:
-            # Unqualified — unique bare match.
             matches = [
                 i
                 for i, c in enumerate(shim.col_names)
@@ -1589,7 +1552,6 @@ def _order_plain_rows(
     if ob.column in out_cols:
         idx = out_cols.index(ob.column)
     elif ob.column in shim.col_names:
-        # Order before projection — not used; order after projection by bare.
         bare = _bare_output_name(ob.column)
         if bare in out_cols:
             idx = out_cols.index(bare)
@@ -1740,8 +1702,6 @@ def _exec_aggregate_over_rows(
 ) -> dict:
     assert plan.aggregate is not None
     agg = plan.aggregate
-    # Reuse pair-based logic by feeding synthetic pairs — easier to
-    # evaluate directly on tuples.
     if agg.func == "COUNT" and agg.column is None and not agg.distinct:
         value: Any = len(rows)
     else:
@@ -1796,11 +1756,10 @@ def _exec_aggregate_over_pairs(
     agg = plan.aggregate
     value = _eval_aggregate_on_pairs(info, pairs, agg)
 
-    # MIN/MAX on empty input → no rows (legacy); SUM/AVG → NULL row.
+    # Empty input: MIN/MAX → no rows; SUM/AVG → one NULL row.
     if value is _EMPTY_AGG:
         return _aggregate_result(stmt, plan, [])
     return _aggregate_result(stmt, plan, [(value,)])
-
 
 _EMPTY_AGG = object()
 
@@ -1899,7 +1858,6 @@ def _agg_state_feed(
     if agg.func == "COUNT":
         if agg.column is None:
             if isinstance(state, set):
-                # COUNT(DISTINCT *) not supported; treat as row id.
                 state.add(id(row))
             else:
                 state[0] += 1
@@ -1975,13 +1933,11 @@ def _exec_group_select(
     assert all(a is not None for a in aggs)
     agg_list: list[Aggregate] = aggs  # type: ignore[assignment]
 
-    # Ordered dict: first-seen key order follows leaf scan (PK order).
     groups: dict[tuple, list] = {}
     group_key_rows: dict[tuple, tuple] = {}
 
     decoded = [_decode_full_row(info, k, v) for k, v in pairs]
     if not group_cols:
-        # Implicit single group over the whole filtered set.
         key: tuple = ()
         groups[key] = _agg_state_new(agg_list)
         group_key_rows[key] = ()
@@ -1997,12 +1953,10 @@ def _exec_group_select(
             for st, agg in zip(groups[key], agg_list):
                 _agg_state_feed(info, st, agg, row)
 
-    # Build output column names and rows.
     out_cols: list[str] = [select_item_label(item) for item in items]
 
     result_rows: list[tuple] = []
     having_names: list[str] = []
-    # HAVING can see group keys, aliases, and aggregate labels.
     for col in group_cols:
         if col not in having_names:
             having_names.append(col)
@@ -2081,7 +2035,6 @@ def _effective_select_items(
             SelectItem(column=col, alias=alias)
             for col, alias in stmt.select_list
         ]
-    # SELECT * GROUP BY ...
     return [SelectItem(column=c) for c in info.col_names]
 
 
@@ -2104,7 +2057,6 @@ def _order_group_rows(
         if label in out_cols:
             idx = out_cols.index(label)
         else:
-            # Match by equivalent aggregate in select list / alias.
             for i, item in enumerate(items):
                 if item.aggregate == ob.aggregate:
                     idx = i
@@ -2201,7 +2153,6 @@ def _eval_having_tri(
                 expr.right, col_names, row, value_map, subq_map
             ),
         )
-    # Column / alias predicates reuse the WHERE evaluator.
     return _eval_where_tri(expr, col_names, row, subq_map)
 
 
@@ -2222,7 +2173,7 @@ def _exec_delete(
     )
     runtime = SubqueryRuntime(tables, trees, indexes, index_trees)
 
-    # Collect matching rows first, then delete (subquery sees pre-change state).
+    # Collect first so subqueries see pre-change state.
     pairs = _fetch_pairs(
         plan,
         info,
@@ -2291,7 +2242,7 @@ def _exec_update(
         plan, tables, trees, indexes, index_trees
     )
     runtime = SubqueryRuntime(tables, trees, indexes, index_trees)
-    # Collect matching rows first, then update (subquery sees pre-change state).
+    # Collect first so subqueries see pre-change state.
     pairs = _fetch_pairs(
         plan,
         info,
@@ -2831,7 +2782,6 @@ def _fetch_pairs(
         assert plan.index_name is not None
         bound = _bind_value(plan.condition.value, outer_env or {})
         if bound is None:
-            # NULL equality is unknown — no index hit.
             return []
         if plan.index_name not in index_trees:
             raise SQLSyntaxError(

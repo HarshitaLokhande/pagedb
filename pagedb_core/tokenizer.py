@@ -1,23 +1,10 @@
-"""
-tokenizer.py — turn a SQL string into a flat list of tokens.
-
-A tokenizer only cares about *pieces of text*, not grammar.
-For example:
-
-    SELECT * FROM users WHERE id = 5
-
-becomes roughly:
-
-    KEYWORD(SELECT), STAR(*), KEYWORD(FROM), IDENT(users),
-    KEYWORD(WHERE), IDENT(id), OP(=), NUMBER(5)
-"""
+"""Tokenize a SQL string into a flat token list."""
 
 from dataclasses import dataclass
 from typing import Union
 
 from pagedb_core.errors import SQLSyntaxError
 
-# Keywords are matched case-insensitively and stored UPPERCASE.
 KEYWORDS = {
     "CREATE",
     "TABLE",
@@ -98,12 +85,10 @@ def tokenize(sql: str) -> list[Token]:
     while i < n:
         ch = sql[i]
 
-        # --- whitespace (ignored) ---
         if ch.isspace():
             i += 1
             continue
 
-        # --- single-character symbols ---
         if ch == "(":
             tokens.append(Token("LPAREN", "("))
             i += 1
@@ -125,7 +110,6 @@ def tokenize(sql: str) -> list[Token]:
             i += 1
             continue
 
-        # --- operators: >=, <=, <>, !=, >, <, = ---
         if ch == ">" and i + 1 < n and sql[i + 1] == "=":
             tokens.append(Token("OP", ">="))
             i += 2
@@ -155,19 +139,17 @@ def tokenize(sql: str) -> list[Token]:
             i += 1
             continue
 
-        # --- single-quoted string literal ---
         if ch == "'":
-            i += 1  # skip opening quote
+            i += 1
             start = i
             while i < n and sql[i] != "'":
                 i += 1
             if i >= n:
                 raise SQLSyntaxError("Unterminated string literal")
             tokens.append(Token("STRING", sql[start:i]))
-            i += 1  # skip closing quote
+            i += 1
             continue
 
-        # --- number (int or float; optional leading minus) ---
         if ch.isdigit() or (
             ch == "-" and i + 1 < n and sql[i + 1].isdigit()
         ):
@@ -176,7 +158,6 @@ def tokenize(sql: str) -> list[Token]:
                 i += 1
             while i < n and sql[i].isdigit():
                 i += 1
-            # Fractional part → FLOAT
             if i < n and sql[i] == "." and i + 1 < n and sql[i + 1].isdigit():
                 i += 1
                 while i < n and sql[i].isdigit():
@@ -186,7 +167,6 @@ def tokenize(sql: str) -> list[Token]:
                 tokens.append(Token("NUMBER", int(sql[start:i])))
             continue
 
-        # --- identifier or keyword ---
         if ch.isalpha() or ch == "_":
             start = i
             i += 1

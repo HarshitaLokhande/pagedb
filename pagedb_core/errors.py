@@ -1,9 +1,4 @@
-"""
-Custom errors for the SQL layer.
-
-Each error is a clear, specific exception so callers (and tests) can tell
-syntax problems apart from missing tables, bad values, and so on.
-"""
+"""Exception types for the SQL layer."""
 
 
 class PageDBError(Exception):
@@ -43,11 +38,7 @@ class TransactionError(PageDBError):
 
 
 class TransactionTooLargeError(PageDBError):
-    """
-    An explicit transaction dirtied more pages than MAX_TXN_DIRTY_PAGES.
-
-    The open transaction is rolled back automatically before this is raised.
-    """
+    """Txn dirtied more than MAX_TXN_DIRTY_PAGES; rolled back before raise."""
 
 
 class DatabaseLockedError(PageDBError):

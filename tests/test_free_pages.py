@@ -1,10 +1,4 @@
-"""
-Database-wide free-page list for SQL tables (Day 16).
-
-Pages freed by DELETE/merge on any table go onto one free list whose head
-lives in the catalog. Later inserts (any table) reuse those pages so the
-file does not keep growing.
-"""
+"""Database-wide free-page list reuse across SQL tables."""
 
 from __future__ import annotations
 
@@ -17,7 +11,6 @@ import pytest
 
 from pagedb_core.database import Database
 from pagedb_core.pager import FORMAT_VERSION, HEADER_FORMAT, PAGE_SIZE
-
 
 N_ROWS = 2000
 
@@ -52,10 +45,6 @@ class TestSqlFreePages(unittest.TestCase):
     def _delete_all(self, db: Database, table: str, n: int, start: int = 1) -> None:
         for i in range(start, start + n):
             db.execute(f"DELETE FROM {table} WHERE id = {i}")
-
-    # ------------------------------------------------------------------
-    # Core reuse
-    # ------------------------------------------------------------------
 
     @pytest.mark.slow
     def test_reinsert_after_delete_does_not_grow_file(self) -> None:
@@ -204,7 +193,6 @@ class TestSqlFreePages(unittest.TestCase):
                 db.trees[name].check_invariants()
         finally:
             db.close()
-
 
 if __name__ == "__main__":
     unittest.main()

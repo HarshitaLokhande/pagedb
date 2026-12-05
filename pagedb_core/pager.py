@@ -1,17 +1,4 @@
-"""
-pager.py — reads and writes fixed-size pages to a database file.
-
-Think of the database file as a notebook where every page is exactly
-PAGE_SIZE bytes.  Page 0 is special: it stores a tiny header that tells
-us the page size and how many pages the file currently has.
-
-Every durable page write goes to the write-ahead log first (see wal.py),
-then to the main file.  On open we run WAL recovery and checkpoint.
-
-Explicit transactions (BEGIN / COMMIT / ROLLBACK) change the write path:
-inside a transaction we log pages and update the in-memory cache, but we
-defer writing the main file and defer the single WAL fsync until COMMIT.
-"""
+"""Read and write fixed-size pages; WAL-aware durability."""
 
 import os
 import struct
@@ -19,31 +6,17 @@ import struct
 from pagedb_core.errors import TransactionTooLargeError
 from pagedb_core.wal import Wal, wal_path_for
 
-# Every page in the file is exactly this many bytes (4 KiB).
 PAGE_SIZE = 4096
 
-# Default cap on distinct dirty pages inside one explicit transaction.
-# Database.__init__ can override this per connection.
+# Cap on distinct dirty pages per explicit transaction (overridable).
 MAX_TXN_DIRTY_PAGES = 2000
 
-# Magic string written at the start of page 0 so we can recognize our files.
 MAGIC = b"PAGEDB01"
 
-# On-disk format version.  Bumped when the page / value layout changes in
-# a way that old files cannot be read (variable-length leaves, then
-# TEXT fields using a 2-byte length for larger values, then catalog
-# row counts for the query planner, then a database-wide free-list head
-# in the catalog, then secondary-index catalog entries, then schema
-# constraints / REAL / BOOLEAN / NULL row encoding / schema_version).
-# Version 0 / missing = pre-variable-record files (no longer supported).
+# Bumped when on-disk layout changes incompatibly. Version 0 unsupported.
 FORMAT_VERSION = 7
 
-# Header layout inside page 0:
-#   bytes 0-7   : MAGIC           (8 bytes)
-#   bytes 8-11  : page_size       (unsigned int, little-endian)
-#   bytes 12-15 : page_count      (unsigned int, little-endian)
-#   bytes 16-19 : format_version  (unsigned int, little-endian)
-# "<"  = little-endian, "8s" = 8-byte string, "I" = unsigned 32-bit int
+# Page-0 header: magic, page_size, page_count, format_version (little-endian).
 HEADER_FORMAT = "<8sIII"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 20 bytes
 
@@ -84,15 +57,11 @@ class Pager:
             raise ValueError("max_txn_dirty_pages must be >= 1")
         self.max_txn_dirty_pages = max_txn_dirty_pages
 
-        # Small in-memory cache: page_number -> page_bytes.
-        # Outside a transaction, write_page is write-through (cache + disk).
-        # Inside a transaction, we update the cache only and flush on COMMIT.
+        # page_number -> bytes; write-through outside txn, deferred inside.
         self._cache: dict[int, bytes] = {}
 
-        # Companion WAL file, e.g. demo.db-wal
         self._wal = Wal(wal_path_for(path))
 
-        # Explicit transaction state (BEGIN / COMMIT / ROLLBACK).
         self._in_transaction = False
         self._dirty: set[int] = set()  # pages changed since BEGIN
         self._txn_wal_pos = 0  # WAL file size at BEGIN (rollback bookmark)
@@ -100,12 +69,9 @@ class Pager:
         self._txn_page_count = 0
 
         if os.path.exists(path):
-            # --- reopen an existing file ---
             self._file = open(path, "r+b")  # read + write, binary
-            # If the main file was never fsync'd (or lost every write since
-            # the last fsync), it can be shorter than a header even though
-            # the WAL holds a committed page-0 image.  In that case run
-            # recovery *before* reading the header so redo can rebuild it.
+            # Main file may be shorter than a header after lost writes;
+            # recover from WAL before reading the header.
             self._file.seek(0, os.SEEK_END)
             main_size = self._file.tell()
             self._file.seek(0)
@@ -115,25 +81,17 @@ class Pager:
                 self._load_header()
             else:
                 self._load_header()
-                # Redo any committed pages that may not have reached the main file.
                 self._recover()
         else:
-            # --- create a brand-new file ---
             self._file = open(path, "w+b")  # create, then read + write
             self._page_count = 1  # only the header page exists so far
-            # Initial header write also goes through the WAL.
             self._write_header()
-
-    # ------------------------------------------------------------------
-    # Header helpers
-    # ------------------------------------------------------------------
 
     def _build_header_page(self) -> bytes:
         """Pack magic, page size, page count, and format version into a page."""
         header = struct.pack(
             HEADER_FORMAT, MAGIC, PAGE_SIZE, self._page_count, FORMAT_VERSION
         )
-        # Pad with zeros so the result is exactly PAGE_SIZE bytes.
         return header + b"\x00" * (PAGE_SIZE - HEADER_SIZE)
 
     def _write_header(self) -> None:
@@ -168,15 +126,10 @@ class Pager:
             )
 
         self._page_count = page_count
-        # Put the header into the cache so later reads are fast.
-        # If the file was shorter than a full page, pad it.
+        # Pad short files to a full page before caching the header.
         if len(raw) < PAGE_SIZE:
             raw = raw + b"\x00" * (PAGE_SIZE - len(raw))
         self._cache[0] = raw
-
-    # ------------------------------------------------------------------
-    # WAL-aware page write + recovery
-    # ------------------------------------------------------------------
 
     def _write_page_internal(
         self, n: int, data: bytes, *, use_wal: bool
@@ -196,8 +149,7 @@ class Pager:
         data = bytes(data)
 
         if self._in_transaction:
-            # Cap distinct dirty pages so one open txn cannot grow without bound.
-            # Re-writing an already-dirty page does not count against the limit.
+            # Cap distinct dirty pages; rewriting an already-dirty page is free.
             if (
                 n not in self._dirty
                 and len(self._dirty) >= self.max_txn_dirty_pages
@@ -208,13 +160,12 @@ class Pager:
                 )
 
         if use_wal:
-            # One fsync per page outside a txn; batch fsync at COMMIT inside.
+            # fsync per page outside txn; batch at COMMIT inside.
             self._wal.append_page(n, data, sync=not self._in_transaction)
 
         self._cache[n] = data
 
         if self._in_transaction:
-            # Defer the main-file write until COMMIT.
             self._dirty.add(n)
         else:
             self._file.seek(n * PAGE_SIZE)
@@ -230,7 +181,6 @@ class Pager:
         """
         pages = self._wal.committed_pages()
         for page_num, data in pages:
-            # A recovered header may raise the official page_count.
             if page_num == 0 and len(data) >= HEADER_SIZE:
                 magic, page_size, page_count, format_version = struct.unpack_from(
                     HEADER_FORMAT, data
@@ -242,15 +192,14 @@ class Pager:
                 ):
                     self._page_count = max(self._page_count, page_count)
 
-            # Allow redo of pages that did not exist in the main file yet.
+            # Redo may extend past the current main-file length.
             if page_num >= self._page_count:
                 self._page_count = page_num + 1
 
             self._write_page_internal(page_num, data, use_wal=False)
 
-        # Checkpoint: durable redo is in the main file; drop the log.
+        # Checkpoint once redo is durable in the main file.
         self._wal.checkpoint()
-        # Header in cache/file may have been updated by redo; reload count.
         if 0 in self._cache:
             _m, _ps, page_count, _ver = struct.unpack_from(
                 HEADER_FORMAT, self._cache[0]
@@ -266,10 +215,6 @@ class Pager:
         """
         self._wal.commit()
 
-    # ------------------------------------------------------------------
-    # Explicit transactions
-    # ------------------------------------------------------------------
-
     @property
     def in_transaction(self) -> bool:
         """True between BEGIN and COMMIT/ROLLBACK."""
@@ -284,7 +229,7 @@ class Pager:
         """
         self._in_transaction = True
         self._dirty = set()
-        # Deep-copy page bytes so ROLLBACK can restore exact images.
+        # Deep-copy so ROLLBACK can restore exact page images.
         self._txn_cache_snapshot = {
             page_num: bytes(data) for page_num, data in self._cache.items()
         }
@@ -298,17 +243,11 @@ class Pager:
         1. Append one COMMIT marker and fsync the WAL once (whole batch).
         2. Write every dirty page into the main database file.
         """
-        # Single fsync for every page record logged since BEGIN, plus the
-        # commit marker itself.
+        # One fsync for all page records since BEGIN plus the commit marker.
         self._wal.commit()
 
-        # ------------------------------------------------------------------
-        # TEST HOOK (inactive by default):
-        # If PAGEDB_CRASH_AT=after_wal_commit, hard-exit *after* the WAL
-        # commit marker is durable but *before* dirty pages are flushed to
-        # the main .db file.  Real crash-recovery tests use this window.
-        # Production / normal runs never set this variable.
-        # ------------------------------------------------------------------
+        # Test hook: PAGEDB_CRASH_AT=after_wal_commit exits after durable
+        # COMMIT marker but before main-file flush.
         if os.environ.get("PAGEDB_CRASH_AT") == "after_wal_commit":
             os._exit(1)
 
@@ -329,9 +268,7 @@ class Pager:
         Restores the in-memory cache and page_count to the BEGIN snapshot,
         and truncates the WAL so uncommitted page records disappear.
         """
-        # Put the cache back exactly as it was at BEGIN.  Pages that were
-        # only dirtied during the txn and were not in the snapshot simply
-        # vanish from the cache; the next read loads the old disk image.
+        # Restore cache to BEGIN snapshot; unsnapshotted dirty pages drop.
         self._cache = {
             page_num: bytes(data)
             for page_num, data in self._txn_cache_snapshot.items()
@@ -343,10 +280,6 @@ class Pager:
         self._txn_cache_snapshot.clear()
         self._in_transaction = False
 
-    # ------------------------------------------------------------------
-    # Validation helper
-    # ------------------------------------------------------------------
-
     def _check_page_number(self, n: int) -> None:
         """Raise ValueError if n is not a valid existing page number."""
         if not isinstance(n, int) or n < 0 or n >= self._page_count:
@@ -354,10 +287,6 @@ class Pager:
                 f"Invalid page number {n}: "
                 f"must be between 0 and {self._page_count - 1}"
             )
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
 
     def read_page(self, n: int) -> bytes:
         """
@@ -368,16 +297,14 @@ class Pager:
         """
         self._check_page_number(n)
 
-        # Cache hit — return a copy so callers cannot mutate our cache.
+        # Return a copy so callers cannot mutate the cache.
         if n in self._cache:
             return bytes(self._cache[n])
 
-        # Cache miss — read from disk.
         self._file.seek(n * PAGE_SIZE)
         data = self._file.read(PAGE_SIZE)
 
         if len(data) < PAGE_SIZE:
-            # File was truncated somehow; pad with zeros.
             data = data + b"\x00" * (PAGE_SIZE - len(data))
 
         self._cache[n] = data
@@ -410,10 +337,8 @@ class Pager:
         new_page_num = self._page_count
         self._page_count += 1
 
-        # Persist the new page count in the header (WAL + main file / cache).
         self._write_header()
 
-        # Write a zero-filled page (WAL + main file / cache).
         blank = b"\x00" * PAGE_SIZE
         self._write_page_internal(new_page_num, blank, use_wal=True)
 
@@ -421,9 +346,8 @@ class Pager:
 
     def close(self) -> None:
         """Flush and close the file handles."""
-        # Important: do NOT flush uncommitted dirty pages to the main file.
-        # Leaving them only in the WAL (with no commit marker) lets recovery
-        # discard an open transaction after a crash or abrupt exit.
+        # Do not flush uncommitted dirty pages — recovery discards WAL
+        # records without a commit marker after a crash.
         if self._file is not None and not self._file.closed:
             self._file.flush()
             self._file.close()

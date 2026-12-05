@@ -1,6 +1,4 @@
-"""
-Tests for the write-ahead log (WAL) — crash safety for page writes.
-"""
+"""Tests for write-ahead log crash safety."""
 
 import os
 import struct
@@ -35,10 +33,6 @@ class TestWal(unittest.TestCase):
             if os.path.exists(p):
                 os.remove(p)
 
-    # ------------------------------------------------------------------
-    # Record encoding round trip
-    # ------------------------------------------------------------------
-
     def test_log_record_round_trip(self):
         """A page record written to the WAL can be read back intact."""
         page_num = 3
@@ -72,10 +66,6 @@ class TestWal(unittest.TestCase):
         stored_crc = struct.unpack_from("<I", raw, len(raw) - 4)[0]
         expected_crc = zlib.crc32(raw[8:-4]) & 0xFFFFFFFF
         self.assertEqual(stored_crc, expected_crc)
-
-    # ------------------------------------------------------------------
-    # Recovery: committed vs uncommitted
-    # ------------------------------------------------------------------
 
     def test_recovery_applies_committed_changes(self):
         """
@@ -168,10 +158,6 @@ class TestWal(unittest.TestCase):
         finally:
             pager2.close()
 
-    # ------------------------------------------------------------------
-    # Crash simulation: WAL written, main file write skipped
-    # ------------------------------------------------------------------
-
     def test_crash_simulation(self):
         """
         Pretend we crashed after logging+committing but before the main
@@ -217,10 +203,6 @@ class TestWal(unittest.TestCase):
         finally:
             pager2.close()
 
-    # ------------------------------------------------------------------
-    # Database.execute commits INSERT / CREATE as one unit
-    # ------------------------------------------------------------------
-
     def test_database_execute_commits(self):
         """INSERT/CREATE go through the WAL and survive a reopen."""
         db = Database(self.path)
@@ -241,7 +223,6 @@ class TestWal(unittest.TestCase):
         """WAL file path is the database path with '-wal' appended."""
         self.assertEqual(wal_path_for("demo.db"), "demo.db-wal")
         self.assertEqual(self.wal_path, self.path + "-wal")
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,4 @@
-"""
-Tests for the SQL tokenizer.
-"""
+"""Tests for the SQL tokenizer."""
 
 import unittest
 

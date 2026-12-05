@@ -1,39 +1,4 @@
-"""
-database.py — public SQL front-end: Database(path).execute(sql)
-
-On-disk layout (one file shared by all tables)
-----------------------------------------------
-Page 0   : Pager header (magic, page size, page count, format version)
-Page 1   : Catalog — free-list head, tables, schemas, roots, row counts,
-           and secondary indexes (name, table, column, root)
-Page 2+  : B+ tree nodes belonging to user tables / indexes (or free pages)
-
-Each table owns its own B+ tree.  The first INT column is the key;
-remaining columns are packed into the value (see rowcodec.py).
-
-Each secondary index is also its own B+ tree in the same file.  Index
-keys pack hash31(column_value) with the row primary key (see indexutil).
-
-One database-wide free list (head on the catalog page) is shared by every
-table's and index's tree so a page freed by DELETE/merge in any tree can
-be reused by any later allocate.
-
-Transactions
-------------
-Outside BEGIN ... COMMIT, each INSERT / CREATE TABLE / CREATE INDEX /
-DROP INDEX / DELETE / UPDATE is autocommit (one WAL commit marker per
-statement).
-
-Inside an explicit transaction, page writes go to the WAL and the
-in-memory cache, but the single COMMIT marker (and one fsync) is written
-only when COMMIT runs.  ROLLBACK restores pager cache, page count,
-catalog (including free-list head, indexes), and B+ tree roots to the
-state captured at BEGIN.
-
-An open transaction may dirty at most MAX_TXN_DIRTY_PAGES distinct pages
-(default 2,000; overridable via Database(..., max_txn_dirty_pages=...)).
-Exceeding the cap auto-rolls back and raises TransactionTooLargeError.
-"""
+"""SQL front-end: Database(path).execute(sql)."""
 
 import struct
 import threading
@@ -87,19 +52,15 @@ from pagedb_core.rowcodec import (
 )
 from pagedb_core.tokenizer import tokenize
 
-# Catalog column type tags (format version 7+).
 _TYPE_TAG = {"INT": 1, "TEXT": 2, "REAL": 3, "BOOLEAN": 4}
 _TAG_TYPE = {v: k for k, v in _TYPE_TAG.items()}
 
-# Per-column flags in the catalog.
 _FLAG_NOT_NULL = 1
 _FLAG_UNIQUE = 2
 _FLAG_HAS_DEFAULT = 4
 
-# Per-index flags.
 _IDX_FLAG_UNIQUE = 1
 
-# Catalog lives on a fixed page so we can find schemas after reopen.
 CATALOG_PAGE = 1
 CATALOG_MAGIC = b"PGCAT001"
 
@@ -114,9 +75,7 @@ class Database:
     ):
         self.path = path
         self.max_txn_dirty_pages = max_txn_dirty_pages
-        # Serialize statements from multiple threads on this object.
         self._thread_lock = threading.Lock()
-        # Single-writer OS lock on the companion path+"-lock" file.
         self._file_lock = FileLock(path)
         self._file_lock.acquire()
 
@@ -126,15 +85,14 @@ class Database:
             self.trees: dict[str, BPlusTree] = {}
             self.indexes: dict[str, IndexInfo] = {}
             self.index_trees: dict[str, BPlusTree] = {}
-            # Shared by every SQL table/index tree; head persisted in catalog.
+            # Shared free list; head persisted in the catalog.
             self.free_list = FreePageList(self.pager, head=0)
 
-            # Catalog snapshot taken at BEGIN (restored on ROLLBACK).
             self._txn_tables: dict[str, TableInfo] | None = None
             self._txn_indexes: dict[str, IndexInfo] | None = None
             self._txn_free_head: int | None = None
 
-            # Brand-new file: only page 0 exists.  Allocate the catalog page.
+            # New file: allocate the catalog page after page 0.
             header = self.pager.read_page(0)
             page_count = struct.unpack_from("<I", header, 12)[0]
 
@@ -145,13 +103,9 @@ class Database:
             else:
                 self._load_catalog()
         except BaseException:
-            # Failed open must not leave the lock held (registry + OS).
+            # Failed open must release the lock.
             self._file_lock.release()
             raise
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
 
     def execute(self, sql: str) -> Any:
         """
@@ -165,7 +119,6 @@ class Database:
             tokens = tokenize(sql)
             stmt = parse(tokens)
 
-            # --- transaction control statements ---
             if isinstance(stmt, Begin):
                 self._begin()
                 return {"ok": True, "action": "begin"}
@@ -178,9 +131,7 @@ class Database:
                 self._rollback()
                 return {"ok": True, "action": "rollback"}
 
-            # Multi-row INSERT must be atomic even in autocommit mode:
-            # wrap it in an implicit transaction so a mid-statement error
-            # rolls back every row from that INSERT.
+            # Multi-row INSERT is atomic even in autocommit (implicit txn).
             implicit_multi_insert = (
                 isinstance(stmt, Insert)
                 and len(stmt.rows) > 1
@@ -189,7 +140,6 @@ class Database:
             if implicit_multi_insert:
                 self._begin()
 
-            # --- data / schema statements ---
             try:
                 result = execute_statement(
                     stmt,
@@ -205,7 +155,6 @@ class Database:
                     alter_table_cb=self._alter_table_add_column,
                 )
             except TransactionTooLargeError as exc:
-                # Undo every change since BEGIN so the DB stays consistent.
                 if self.pager.in_transaction:
                     self._rollback()
                 raise TransactionTooLargeError(
@@ -223,7 +172,7 @@ class Database:
                 self._commit()
                 return result
 
-            # Autocommit only when we are NOT inside an explicit transaction.
+            # Autocommit only outside an explicit transaction.
             if (
                 isinstance(
                     stmt,
@@ -290,18 +239,13 @@ class Database:
             pairs = tree.range_scan(low, high)
             return [pk_from_index_key(k) for k, _v in pairs]
 
-    # ------------------------------------------------------------------
-    # BEGIN / COMMIT / ROLLBACK
-    # ------------------------------------------------------------------
-
     def _begin(self) -> None:
         """Start an explicit transaction; nested BEGIN is an error."""
         if self.pager.in_transaction:
             raise TransactionError(
                 "Already in a transaction (nested BEGIN is not supported)"
             )
-        # Snapshot catalog so ROLLBACK can restore table list + roots,
-        # indexes, row counts (planner estimates), and free-list head.
+        # Snapshot catalog (tables, roots, indexes, counts, free head).
         self._txn_tables = {
             name: self._clone_table_info(info)
             for name, info in self.tables.items()
@@ -356,7 +300,7 @@ class Database:
         for name, info in self._txn_tables.items():
             restored = self._clone_table_info(info)
             self.tables[name] = restored
-            # Re-attach trees at the old root so in-memory roots match disk.
+            # Re-attach trees so in-memory roots match the restored catalog.
             self.trees[name] = BPlusTree.attach(
                 self.pager, restored.root_page, free_list=self.free_list
             )
@@ -387,10 +331,6 @@ class Database:
             unique_cols=set(info.unique_cols),
             defaults=dict(info.defaults),
         )
-
-    # ------------------------------------------------------------------
-    # CREATE TABLE / CREATE INDEX / DROP INDEX
-    # ------------------------------------------------------------------
 
     def _create_table(self, stmt: CreateTable) -> None:
         if stmt.name in self.tables:
@@ -430,7 +370,6 @@ class Database:
         self.tables[stmt.name] = info
         self.trees[stmt.name] = tree
 
-        # UNIQUE columns get an automatic secondary index.
         for col in stmt.columns:
             if col.unique and col.name != stmt.columns[0].name:
                 self._create_unique_index(stmt.name, col.name)
@@ -538,7 +477,6 @@ class Database:
         if info is None:
             raise UnknownTableError(f"Unknown table: {stmt.name!r}")
 
-        # Free every secondary index on this table first (including UNIQUE).
         for idx_name in list(self.indexes.keys()):
             idx = self.indexes[idx_name]
             if idx.table != stmt.name:
@@ -562,14 +500,12 @@ class Database:
                 f"Column {col.name!r} already exists in table {stmt.table!r}"
             )
 
-        # NOT NULL without DEFAULT cannot fill existing rows.
         if col.not_null and not col.has_default and info.row_count > 0:
             raise NotNullError(
                 f"Cannot ADD COLUMN {col.name!r} NOT NULL without DEFAULT "
                 f"when table {stmt.table!r} already has rows"
             )
 
-        # UNIQUE with a constant DEFAULT would collide across existing rows.
         if col.unique and info.row_count > 1:
             fill = col.default if col.has_default else None
             if fill is not None:
@@ -605,10 +541,6 @@ class Database:
         for idx_name, idx in self.indexes.items():
             self.indexes[idx_name].root_page = self.index_trees[idx_name].root
         self._write_catalog()
-
-    # ------------------------------------------------------------------
-    # Catalog page (page 1)
-    # ------------------------------------------------------------------
 
     def _write_catalog(self) -> None:
         """

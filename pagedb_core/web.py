@@ -1,20 +1,4 @@
-"""
-web.py — small Flask UI on top of the pagedb engine.
-
-Run:
-    python -m pagedb_core.web mydb.db
-
-Opens http://127.0.0.1:5000/ with a SQL box, results table, and an SVG
-drawing of the selected table's B+ tree.
-
-Design notes
-------------
-- One shared Database object for the whole process (so BEGIN / COMMIT /
-  ROLLBACK span multiple HTTP requests, just like a shell session).
-- A threading.Lock serializes every request that touches the database.
-  The engine is single-threaded; the lock makes that explicit.
-- Errors become {"error": "..."} JSON — never a Python traceback.
-"""
+"""Small Flask UI on top of the pagedb engine."""
 
 from __future__ import annotations
 
@@ -49,7 +33,6 @@ def create_app(db: Database) -> Flask:
     from the command line.
     """
     app = Flask(__name__)
-    # One lock for every route that reads or writes the engine.
     lock = threading.Lock()
 
     @app.get("/")
@@ -182,20 +165,13 @@ def create_app(db: Database) -> Flask:
 
 
 def _reset_database(db: Database) -> None:
-    """
-    Drop indexes then tables via Database.execute (normal DROP paths).
-
-    Non-unique indexes are dropped with DROP INDEX. UNIQUE indexes that
-    enforce constraints cannot use DROP INDEX; DROP TABLE frees them.
-    """
-    # Snapshot names first — execute mutates the catalogs.
+    """Drop indexes then tables; snapshot names because execute mutates catalogs."""
     index_names = list(db.indexes.keys())
     for name in index_names:
         idx = db.indexes.get(name)
         if idx is None:
             continue
         if idx.is_unique:
-            # UNIQUE indexes are removed with their table.
             continue
         db.execute(f"DROP INDEX {name}")
 
@@ -277,11 +253,9 @@ def _result_to_json(result: dict[str, Any]) -> dict[str, Any]:
     plan lines — so the UI has one place to show non-tabular output.
     """
     if "columns" in result and "rows" in result:
-        # Convert tuples → lists so the payload is plain JSON data.
         rows = [list(row) for row in result["rows"]]
         return {"columns": list(result["columns"]), "rows": rows}
 
-    # Reuse the CLI formatter so web messages match the shell wording.
     return {"message": format_result(result)}
 
 
@@ -310,12 +284,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     app = create_app(db)
     try:
-        # Bind to localhost only — this is a learning tool, not a server.
+        # Bind to localhost only.
         app.run(host="127.0.0.1", port=args.port, debug=False)
     finally:
         db.close()
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

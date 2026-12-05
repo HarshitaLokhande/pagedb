@@ -1,9 +1,4 @@
-"""
-Tests for ORDER BY, LIMIT, and aggregates (Day 18).
-
-Covers: parsing, planner EXPLAIN hints (no sort vs SORT, row-count /
-first-leaf / last-leaf shortcuts), executor results, and clear errors.
-"""
+"""Tests for ORDER BY, LIMIT, and aggregates."""
 
 import os
 import tempfile

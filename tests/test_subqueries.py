@@ -1,10 +1,4 @@
-"""
-Tests for uncorrelated subqueries (Day 25a).
-
-Covers: scalar subqueries in WHERE / SELECT list / HAVING,
-IN / NOT IN (SELECT ...), NULL semantics, empty results, nesting
-up to 3 levels, UPDATE / DELETE, EXPLAIN "uncorrelated, cached",
-rollback, and a fixed-seed randomized check vs a Python reference.
+"""Tests for uncorrelated subqueries.
 
 Suites over 5 seconds are marked @pytest.mark.slow.
 """
@@ -51,11 +45,6 @@ class _DbTest(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         _cleanup(self.path)
-
-
-# ---------------------------------------------------------------------------
-# Parser
-# ---------------------------------------------------------------------------
 
 
 class TestSubqueryParser(unittest.TestCase):
@@ -117,11 +106,6 @@ class TestSubqueryParser(unittest.TestCase):
         from pagedb_core.parser import InWhere
 
         self.assertIsInstance(stmt.where, InWhere)
-
-
-# ---------------------------------------------------------------------------
-# Scalar subquery execution
-# ---------------------------------------------------------------------------
 
 
 class TestScalarSubquery(_DbTest):
@@ -213,11 +197,6 @@ class TestScalarSubquery(_DbTest):
         self.assertEqual(rows, [("NY", 30)])
 
 
-# ---------------------------------------------------------------------------
-# IN / NOT IN
-# ---------------------------------------------------------------------------
-
-
 class TestInSubquery(_DbTest):
     def _seed(self):
         self.db.execute(
@@ -296,11 +275,6 @@ class TestInSubquery(_DbTest):
             "(SELECT user_id FROM flags) ORDER BY name"
         )["rows"]
         self.assertEqual(rows, [("Ada",)])
-
-
-# ---------------------------------------------------------------------------
-# UPDATE / DELETE / nesting / EXPLAIN / rollback
-# ---------------------------------------------------------------------------
 
 
 class TestSubqueryDmlAndExplain(_DbTest):
@@ -431,11 +405,6 @@ class TestSubqueryDmlAndExplain(_DbTest):
             "SELECT id, ref FROM t ORDER BY id"
         )["rows"]
         self.assertEqual(rows, [(1, 1), (2, 1), (3, 2)])
-
-
-# ---------------------------------------------------------------------------
-# Randomized reference
-# ---------------------------------------------------------------------------
 
 
 def _ref_scalar_max(scores: list[int]) -> int | None:
@@ -582,7 +551,6 @@ class TestSubqueryRandomReference(_DbTest):
     def test_random_larger_slow(self):
         for seed in (99, 100, 101):
             self._run_seed(seed, n_users=60, n_orders=120)
-
 
 if __name__ == "__main__":
     unittest.main()

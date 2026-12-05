@@ -1,6 +1,4 @@
-"""
-Tests for the persistent B+ tree built on top of the Pager.
-"""
+"""Tests for the persistent B+ tree."""
 
 import os
 import random
@@ -31,10 +29,6 @@ class TestBPlusTree(unittest.TestCase):
         tree = BPlusTree(pager)
         return pager, tree
 
-    # ------------------------------------------------------------------
-    # Basic insert and search
-    # ------------------------------------------------------------------
-
     def test_insert_and_search_few_keys(self):
         """Insert a handful of keys and find them again with search."""
         pager, tree = self._open_tree()
@@ -51,10 +45,6 @@ class TestBPlusTree(unittest.TestCase):
         finally:
             pager.close()
 
-    # ------------------------------------------------------------------
-    # Large random insert then search everything
-    # ------------------------------------------------------------------
-
     @pytest.mark.slow
     def test_insert_10000_random_keys_then_search_all(self):
         """Insert 10,000 keys in random order, then search every one."""
@@ -70,10 +60,6 @@ class TestBPlusTree(unittest.TestCase):
                 self.assertEqual(tree.search(k), f"v{k}".encode())
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Range scans
-    # ------------------------------------------------------------------
 
     def test_range_scan(self):
         """range_scan should return (key, value) pairs in sorted order."""
@@ -112,10 +98,6 @@ class TestBPlusTree(unittest.TestCase):
         finally:
             pager.close()
 
-    # ------------------------------------------------------------------
-    # Duplicate keys replace the value
-    # ------------------------------------------------------------------
-
     def test_duplicate_key_replaces_value(self):
         """Inserting an existing key should overwrite its value."""
         pager, tree = self._open_tree()
@@ -130,10 +112,6 @@ class TestBPlusTree(unittest.TestCase):
             self.assertEqual(tree.range_scan(42, 42), [(42, b"second")])
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Persistence across close / reopen
-    # ------------------------------------------------------------------
 
     def test_persistence_across_reopen(self):
         """Data must survive closing the pager and opening a new tree."""
@@ -155,7 +133,6 @@ class TestBPlusTree(unittest.TestCase):
             )
         finally:
             pager2.close()
-
 
 if __name__ == "__main__":
     unittest.main()

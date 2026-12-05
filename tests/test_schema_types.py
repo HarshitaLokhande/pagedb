@@ -1,8 +1,4 @@
-"""
-Tests for schema and types (Day 22): NULL, constraints, REAL/BOOLEAN,
-DROP TABLE, ALTER TABLE ADD COLUMN, format version, crash recovery, and
-a randomized NULL-aware reference comparison.
-"""
+"""Tests for NULL, constraints, REAL/BOOLEAN, DROP/ALTER TABLE."""
 
 from __future__ import annotations
 
@@ -63,11 +59,6 @@ class _TempDb(unittest.TestCase):
                     os.remove(p)
                 except OSError:
                     pass
-
-
-# ---------------------------------------------------------------------------
-# Tokenizer / parser
-# ---------------------------------------------------------------------------
 
 
 class TestSchemaTypesTokenizer(unittest.TestCase):
@@ -156,11 +147,6 @@ class TestSchemaTypesParser(unittest.TestCase):
         stmt = parse(tokenize("SELECT COUNT(name) FROM t"))
         self.assertEqual(stmt.aggregate.func, "COUNT")
         self.assertEqual(stmt.aggregate.column, "name")
-
-
-# ---------------------------------------------------------------------------
-# NULL semantics
-# ---------------------------------------------------------------------------
 
 
 class TestNullSemantics(_TempDb):
@@ -274,11 +260,6 @@ class TestNullSemantics(_TempDb):
         )
 
 
-# ---------------------------------------------------------------------------
-# Constraints
-# ---------------------------------------------------------------------------
-
-
 class TestConstraints(_TempDb):
     def test_not_null_on_insert_and_update(self):
         db = Database(self.path)
@@ -345,11 +326,6 @@ class TestConstraints(_TempDb):
             db.close()
 
 
-# ---------------------------------------------------------------------------
-# REAL / BOOLEAN
-# ---------------------------------------------------------------------------
-
-
 class TestRealBoolean(_TempDb):
     def test_store_and_type_check(self):
         db = Database(self.path)
@@ -411,11 +387,6 @@ class TestRealBoolean(_TempDb):
         self.assertEqual(decode_row(["INT", "TEXT"], short), [None])
 
 
-# ---------------------------------------------------------------------------
-# DROP TABLE
-# ---------------------------------------------------------------------------
-
-
 class TestDropTable(_TempDb):
     def test_drop_frees_pages_and_indexes(self):
         db = Database(self.path)
@@ -469,11 +440,6 @@ class TestDropTable(_TempDb):
                 db.execute("SELECT * FROM t")
         finally:
             db.close()
-
-
-# ---------------------------------------------------------------------------
-# ALTER TABLE ADD COLUMN
-# ---------------------------------------------------------------------------
 
 
 class TestAlterTable(_TempDb):
@@ -542,11 +508,6 @@ class TestAlterTable(_TempDb):
             db.close()
 
 
-# ---------------------------------------------------------------------------
-# Format version
-# ---------------------------------------------------------------------------
-
-
 class TestFormatVersionSchema(_TempDb):
     def test_format_version_bumped(self):
         self.assertGreaterEqual(FORMAT_VERSION, 7)
@@ -570,11 +531,6 @@ class TestFormatVersionSchema(_TempDb):
             "unsupported file format version",
             str(ctx.exception).lower(),
         )
-
-
-# ---------------------------------------------------------------------------
-# Crash recovery around DROP TABLE
-# ---------------------------------------------------------------------------
 
 
 class TestDropTableCrash(unittest.TestCase):
@@ -639,11 +595,6 @@ class TestDropTableCrash(unittest.TestCase):
             self.assertEqual(rows, [(1, "x")])
         finally:
             db.close()
-
-
-# ---------------------------------------------------------------------------
-# Randomized vs Python reference (NULLs), fixed seeds
-# ---------------------------------------------------------------------------
 
 
 def _ref_eval(op: str, left, right) -> bool:

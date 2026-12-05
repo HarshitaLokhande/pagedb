@@ -1,10 +1,4 @@
-"""
-Tests for variable-length leaf records (step 4a).
-
-Leaves no longer use fixed 100-byte value slots.  Tiny values must pack
-more tightly; updates and deletes must reclaim space; old file headers
-must be rejected.
-"""
+"""Tests for variable-length leaf records."""
 
 import os
 import random
@@ -61,10 +55,6 @@ class TestVariableRecords(unittest.TestCase):
         keys, _, _ = tree._leaf_read_all(page)
         return len(keys)
 
-    # ------------------------------------------------------------------
-    # Density: tiny values pack more than the old fixed 37-slot layout
-    # ------------------------------------------------------------------
-
     def test_tiny_values_hold_more_keys_than_fixed_slots(self):
         """
         One-byte values must fit more than the old fixed-slot maximum (37)
@@ -110,10 +100,6 @@ class TestVariableRecords(unittest.TestCase):
         finally:
             pager.close()
 
-    # ------------------------------------------------------------------
-    # Mixed value sizes
-    # ------------------------------------------------------------------
-
     def test_mixed_value_sizes(self):
         """Small, medium, and max-sized values coexist and round-trip."""
         pager, tree = self._open_tree()
@@ -138,10 +124,6 @@ class TestVariableRecords(unittest.TestCase):
             tree.check_invariants()
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Updates: longer and shorter values
-    # ------------------------------------------------------------------
 
     def test_update_with_longer_and_shorter_value(self):
         """Replacing a value with a longer or shorter blob must work."""
@@ -186,10 +168,6 @@ class TestVariableRecords(unittest.TestCase):
         finally:
             pager.close()
 
-    # ------------------------------------------------------------------
-    # Delete then insert reuses space (compaction on write)
-    # ------------------------------------------------------------------
-
     def test_delete_then_insert_reuses_space(self):
         """
         After deleting large values, a full-sized leaf must again accept
@@ -232,10 +210,6 @@ class TestVariableRecords(unittest.TestCase):
         finally:
             pager.close()
 
-    # ------------------------------------------------------------------
-    # Old file format version
-    # ------------------------------------------------------------------
-
     def test_old_format_version_raises_clear_error(self):
         """Opening a header with an old format version must fail clearly."""
         # Build a page-0 header that looks like pagedb but version 0
@@ -267,10 +241,6 @@ class TestVariableRecords(unittest.TestCase):
             self.assertEqual(version, FORMAT_VERSION)
         finally:
             pager.close()
-
-    # ------------------------------------------------------------------
-    # Randomized dict comparison with fixed seeds
-    # ------------------------------------------------------------------
 
     def _assert_tree_matches_dict(self, tree: BPlusTree, reference: dict):
         for key, value in reference.items():
@@ -355,7 +325,6 @@ class TestVariableRecords(unittest.TestCase):
         for seed in (7, 42, 2026):
             with self.subTest(seed=seed):
                 self._run_randomized_dict_compare(seed)
-
 
 if __name__ == "__main__":
     unittest.main()

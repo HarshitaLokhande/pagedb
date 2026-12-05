@@ -1,18 +1,4 @@
-"""
-Fault-injection tests for WAL recovery (Day 14).
-
-These tests never pull the power cord.  They wrap the real .db / .db-wal
-file objects so a test can pretend:
-
-  (a) writes after the last fsync never reached durable storage
-  (b) only the first half of a page made it into the main file
-  (c) the WAL ends with a truncated (partial) record
-  (d) the WAL COMMIT marker is durable, but only some dirty pages
-      were copied into the main file
-  (+) recovery itself is interrupted, then run again (idempotent)
-
-No production code is required for these hooks — the wrapper lives here.
-"""
+"""Fault-injection tests for WAL recovery (fake disk failures)."""
 
 from __future__ import annotations
 
@@ -403,10 +389,6 @@ class TestFaultInjection(unittest.TestCase):
         finally:
             db.close()
 
-    # ------------------------------------------------------------------
-    # (a) Dropped writes since last fsync
-    # ------------------------------------------------------------------
-
     def test_a_dropped_writes_since_last_fsync(self) -> None:
         """
         Committed work fsync'd the WAL; uncommitted work did not.
@@ -435,10 +417,6 @@ class TestFaultInjection(unittest.TestCase):
             expect_present=[(1, "Alice")],
             expect_absent_ids=[2],
         )
-
-    # ------------------------------------------------------------------
-    # (b) Torn page write to the main file
-    # ------------------------------------------------------------------
 
     def test_b_torn_main_page_write(self) -> None:
         """
@@ -471,10 +449,6 @@ class TestFaultInjection(unittest.TestCase):
             expect_absent_ids=[2],
         )
 
-    # ------------------------------------------------------------------
-    # (c) Partial WAL record at end of file
-    # ------------------------------------------------------------------
-
     def test_c_partial_wal_record(self) -> None:
         """
         Alice is fully committed.  Bob's WAL append is torn in half.
@@ -500,10 +474,6 @@ class TestFaultInjection(unittest.TestCase):
             expect_present=[(1, "Alice")],
             expect_absent_ids=[2],
         )
-
-    # ------------------------------------------------------------------
-    # (d) WAL commit durable, only some main pages flushed
-    # ------------------------------------------------------------------
 
     def test_d_partial_main_flush_after_wal_commit(self) -> None:
         """
@@ -546,10 +516,6 @@ class TestFaultInjection(unittest.TestCase):
             expect_present=[(1, "Alice"), (2, "Bob")],
             expect_absent_ids=[3],
         )
-
-    # ------------------------------------------------------------------
-    # (+) Recovery is idempotent
-    # ------------------------------------------------------------------
 
     def test_recovery_is_idempotent(self) -> None:
         """
@@ -617,7 +583,6 @@ class TestFaultInjection(unittest.TestCase):
             _check_all_trees(db3)
         finally:
             db3.close()
-
 
 if __name__ == "__main__":
     unittest.main()

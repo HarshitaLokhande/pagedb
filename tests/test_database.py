@@ -1,6 +1,4 @@
-"""
-Tests for the SQL database layer built on the B+ tree.
-"""
+"""Tests for the SQL database layer."""
 
 import os
 import tempfile
@@ -36,10 +34,6 @@ class TestDatabase(unittest.TestCase):
                     pass
         if os.path.exists(self.path):
             os.remove(self.path)
-
-    # ------------------------------------------------------------------
-    # CREATE / INSERT / SELECT *
-    # ------------------------------------------------------------------
 
     def test_create_insert_select_all(self):
         db = Database(self.path)
@@ -111,10 +105,6 @@ class TestDatabase(unittest.TestCase):
         finally:
             db.close()
 
-    # ------------------------------------------------------------------
-    # Persistence across close / reopen
-    # ------------------------------------------------------------------
-
     def test_schema_and_data_survive_reopen(self):
         db = Database(self.path)
         db.execute("CREATE TABLE users (id INT, name TEXT)")
@@ -131,10 +121,6 @@ class TestDatabase(unittest.TestCase):
                 db2.execute("CREATE TABLE users (id INT, name TEXT)")
         finally:
             db2.close()
-
-    # ------------------------------------------------------------------
-    # Error cases
-    # ------------------------------------------------------------------
 
     def test_syntax_error(self):
         db = Database(self.path)

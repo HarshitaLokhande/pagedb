@@ -1,6 +1,4 @@
-"""
-Tests for MAX_TXN_DIRTY_PAGES / TransactionTooLargeError.
-"""
+"""Tests for MAX_TXN_DIRTY_PAGES / TransactionTooLargeError."""
 
 import os
 import tempfile
@@ -131,7 +129,6 @@ class TestTxnDirtyPageLimit(unittest.TestCase):
             self.assertEqual(result["rows"], [(1, "Alice"), (2, "Bob")])
         finally:
             db2.close()
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,4 @@
-"""
-Cross-platform exclusive lock on a companion file (path + "-lock").
-
-Windows uses msvcrt.locking; Linux/macOS use fcntl.flock.  Both are
-released automatically when the process exits (or the lock file handle
-is closed), so a crash cannot leave the database locked forever.
-
-An in-process registry also blocks a second Database on the same path
-inside one process (OS locks alone are not portable for that case).
-"""
+"""Exclusive single-writer lock on a companion -lock file."""
 
 from __future__ import annotations
 
@@ -18,7 +9,6 @@ from typing import BinaryIO
 
 from pagedb_core.errors import DatabaseLockedError
 
-# Absolute db path -> FileLock still held in this process.
 _held: dict[str, "FileLock"] = {}
 _held_guard = threading.Lock()
 
@@ -88,10 +78,6 @@ class FileLock:
             fh.close()
         except OSError:
             pass
-
-    # ------------------------------------------------------------------
-    # Platform helpers
-    # ------------------------------------------------------------------
 
     @staticmethod
     def _ensure_one_byte(fh: BinaryIO) -> None:

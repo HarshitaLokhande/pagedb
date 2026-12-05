@@ -1,16 +1,4 @@
-"""
-wal.py — write-ahead log for crash safety.
-
-Before any page is written to the main database file, we append a record
-to a companion log file (e.g. demo.db-wal) and flush it to disk.  After a
-logical unit of work (one CREATE or INSERT), we append a commit marker.
-
-On open, recovery reads the log:
-  - page records that belong to a committed transaction are re-applied
-  - records with a bad checksum are ignored
-  - page records with no following commit marker are ignored
-Then the WAL is cleared (checkpoint).
-"""
+"""Write-ahead log for crash-safe page writes."""
 
 from __future__ import annotations
 
@@ -19,24 +7,16 @@ import struct
 import zlib
 from typing import Any
 
-# Must match pagedb_core.pager.PAGE_SIZE.  Duplicated here so wal.py does
-# not import pager.py (pager imports wal — that would be a circular import).
+# Duplicated from pager to avoid a circular import.
 PAGE_SIZE = 4096
 
-# Every WAL record starts with this magic so we can recognize our format.
 WAL_MAGIC = b"WALREC01"
 
-# Record type tags (one byte after the magic).
 PAGE_RECORD = 1
 COMMIT_RECORD = 2
 
-# PAGE record layout (little-endian):
-#   magic (8) + type (1) + page_num (4) + data (PAGE_SIZE) + crc32 (4)
-# COMMIT record layout:
-#   magic (8) + type (1) + crc32 (4)
-#
-# The CRC covers everything after the magic and before the CRC itself,
-# so a torn write at the end of the file fails the checksum check.
+# PAGE: magic+type+page_num+data+crc32; COMMIT: magic+type+crc32.
+# CRC covers bytes after magic and before the crc (rejects torn tails).
 _PAGE_HEADER = "<8sBI"  # magic, type, page_num
 _PAGE_HEADER_SIZE = struct.calcsize(_PAGE_HEADER)  # 13
 _CRC_SIZE = 4
@@ -99,17 +79,11 @@ class Wal:
         later appends can continue in the same handle when needed.
         """
         self.path = path
-        # "a+b" creates the file if missing and lets us read + append.
-        # We also need to overwrite/truncate on checkpoint, so use "r+b"
-        # when the file already exists, else create with "w+b".
+        # r+b when present (truncate on checkpoint); else create w+b.
         if os.path.exists(path):
             self._file = open(path, "r+b")
         else:
             self._file = open(path, "w+b")
-
-    # ------------------------------------------------------------------
-    # Writing
-    # ------------------------------------------------------------------
 
     def append_page(
         self, page_num: int, data: bytes, *, sync: bool = True
@@ -148,13 +122,7 @@ class Wal:
 
     def _append_raw(self, record: bytes, *, sync: bool) -> None:
         """Write bytes at end of file; optionally fsync for durability."""
-        # ------------------------------------------------------------------
-        # TEST HOOK (inactive by default):
-        # If PAGEDB_CRASH_AT=torn_wal, write only the first half of this
-        # record, force it to disk, then hard-exit.  That leaves a truncated
-        # last frame for recovery to reject (checksum / length check).
-        # Production / normal runs never set this variable.
-        # ------------------------------------------------------------------
+        # Test hook: PAGEDB_CRASH_AT=torn_wal writes a half record then exits.
         if os.environ.get("PAGEDB_CRASH_AT") == "torn_wal":
             half = max(1, len(record) // 2)
             self._file.seek(0, os.SEEK_END)
@@ -169,10 +137,6 @@ class Wal:
         if sync:
             os.fsync(self._file.fileno())
 
-    # ------------------------------------------------------------------
-    # Reading / recovery helpers
-    # ------------------------------------------------------------------
-
     def read_all_records(self) -> list[dict[str, Any]]:
         """
         Scan the WAL and return every record that parses and checksums.
@@ -186,13 +150,12 @@ class Wal:
         offset = 0
 
         while offset < len(blob):
-            # Need at least a commit-sized frame to read magic + type.
             if offset + _COMMIT_HEADER_SIZE > len(blob):
                 break
 
             magic = blob[offset : offset + 8]
             if magic != WAL_MAGIC:
-                # Unknown bytes — stop; do not try to resync for this toy WAL.
+                # Unknown magic — stop (no resync).
                 break
 
             rec_type = blob[offset + 8]
@@ -204,9 +167,7 @@ class Wal:
                 payload = raw[8:-4]  # type + page_num + data
                 stored_crc = struct.unpack_from("<I", raw, len(raw) - 4)[0]
                 if (zlib.crc32(payload) & 0xFFFFFFFF) != stored_crc:
-                    # Bad checksum: skip this record and keep scanning.
-                    # (Educational choice: advance by one record size so a
-                    # single corrupt frame does not hide a later good one.)
+                    # Bad checksum: skip one frame and keep scanning.
                     offset += PAGE_RECORD_SIZE
                     continue
 
@@ -236,7 +197,6 @@ class Wal:
                 offset += COMMIT_RECORD_SIZE
 
             else:
-                # Unknown type tag — stop scanning.
                 break
 
         return records
